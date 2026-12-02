@@ -1,0 +1,271 @@
+:root {
+  --bg-canvas: #f7f5f0;
+  --bg-rail: #efece4;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f2efe7;
+  --bg-hover: #eae5da;
+  --border: #e4dfd5;
+  --border-strong: #cfc8ba;
+  --ink: #191815;
+  --ink-secondary: #534f47;
+  --ink-muted: #69645b;
+  --rec: #d64527;
+  --rec-hover: #bc381d;
+  --rec-soft: #fdf0ec;
+  --rec-border: #f3c8bc;
+  --var-blue: #1a58c7;
+  --var-soft: #edf3ff;
+  --var-border: #c5d9fb;
+  --var-ink: #143f8f;
+  --safe: #157347;
+  --safe-soft: #ebf7f0;
+  --safe-border: #b8e0ca;
+  --safe-ink: #0f5132;
+  --danger: #b42318;
+  --danger-soft: #fef3f2;
+  --danger-border: #f4c6c3;
+  --danger-ink: #7a1811;
+  --warn: #a15c07;
+  --warn-soft: #fef6e6;
+  --warn-border: #f2d399;
+  --warn-ink: #6e3d05;
+  --shadow-float: 0 12px 32px -6px rgba(25, 24, 21, 0.16), 0 2px 6px rgba(25, 24, 21, 0.07);
+  --radius: 12px;
+  --radius-sm: 8px;
+  --radius-xs: 6px;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  --font-mono: "Cascadia Mono", "Consolas", monospace;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  font-family: var(--font-sans);
+  color: var(--ink);
+  background: var(--bg-canvas);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  font-size: 14px;
+  line-height: 1.55;
+  caret-color: var(--rec);
+}
+
+body.hud-body,
+body.launcher-body {
+  background: transparent;
+  overflow: hidden;
+  user-select: none;
+}
+
+::selection {
+  background: #f5d3c9;
+  color: var(--ink);
+}
+
+:focus-visible {
+  outline: 2px solid var(--var-blue);
+  outline-offset: 2px;
+}
+
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #d2cbc0;
+  border-radius: 99px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #b5ada0;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+button {
+  font-family: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  border: none;
+  background: none;
+  color: inherit;
+}
+
+button:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+input,
+textarea,
+select {
+  font-family: inherit;
+  font-size: 13px;
+  color: var(--ink);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 7px 10px;
+  transition: border-color 150ms var(--ease-out), background 150ms var(--ease-out);
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--ink-muted);
+  opacity: 1;
+}
+
+input:focus,
+textarea:focus,
+select:focus {
+  border-color: var(--var-blue);
+  outline: none;
+  box-shadow: 0 0 0 3px rgba(26, 88, 199, 0.14);
+}
+
+kbd {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-strong);
+  color: var(--ink-secondary);
+}
+
+/* Shared Operate-mode control vocabulary */
+.btn-primary,
+.btn-secondary,
+.btn-ok,
+.btn-danger,
+.btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border-radius: var(--radius-sm);
+  font-weight: 600;
+  font-size: 13px;
+  line-height: 1.25;
+  white-space: nowrap;
+  transition: background 150ms var(--ease-out), border-color 150ms var(--ease-out),
+    color 150ms var(--ease-out), transform 110ms var(--ease-out);
+}
+
+.btn-primary:active:not(:disabled),
+.btn-secondary:active:not(:disabled),
+.btn-ok:active:not(:disabled),
+.btn-danger:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+
+.btn-primary {
+  background: var(--ink);
+  color: #ffffff;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: #2f2d28;
+}
+
+.btn-secondary {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  color: var(--ink);
+}
+
+.btn-secondary:hover:not(:disabled) {
+  background: var(--bg-subtle);
+  border-color: #b8b0a1;
+}
+
+.btn-secondary.active-toggle {
+  background: var(--bg-subtle);
+  border-color: var(--ink);
+}
+
+.btn-ok {
+  background: var(--safe);
+  color: #ffffff;
+}
+
+.btn-ok:hover:not(:disabled) {
+  background: #115f3a;
+}
+
+.btn-danger {
+  background: var(--danger);
+  color: #ffffff;
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: #961c13;
+}
+
+.btn-ghost {
+  color: var(--ink-secondary);
+}
+
+.btn-ghost:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+
+.icon-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-secondary);
+  flex-shrink: 0;
+  transition: background 140ms var(--ease-out), color 140ms var(--ease-out);
+}
+
+.icon-btn:hover:not(:disabled) {
+  background: rgba(25, 24, 21, 0.07);
+  color: var(--ink);
+}
+
+.icon-btn.danger:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.icon-btn.shield-on {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

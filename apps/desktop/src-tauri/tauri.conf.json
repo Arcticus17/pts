@@ -1,0 +1,41 @@
+{
+  "$schema": "https://raw.githubusercontent.com/nicholasio/tauri-docs/refs/heads/v2/src/content/docs/_schema/config.schema.json",
+  "productName": "PTS",
+  "version": "0.3.0",
+  "identifier": "com.pts.app",
+  "build": {
+    "frontendDist": "../dist",
+    "devUrl": "http://127.0.0.1:1430",
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build"
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "PTS Contributors",
+    "category": "Productivity",
+    "shortDescription": "Products to Skills — 边操作边说，把桌面操作转化为可复用技能",
+    "longDescription": "PTS (Products to Skills) 是一款面向 Windows 桌面的 Show-to-Skill 技能录制、离线语音讲解、0-Token 视觉/语义回放与标准 MCP Server 自动化工具。",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "nsis": {
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": false,
+        "installMode": "currentUser",
+        "compression": "lzma",
+        "installerIcon": "icons/icon.ico"
+      }
+    }
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:1430 http://127.0.0.1:1430"
+    }
+  }
+}

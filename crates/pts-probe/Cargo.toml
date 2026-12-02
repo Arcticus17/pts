@@ -1,0 +1,16 @@
+[package]
+name = "pts-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pts-asr = { path = "../pts-asr" }
+pts-compiler = { path = "../pts-compiler" }
+pts-core = { path = "../pts-core" }
+pts-win = { path = "../pts-win" }
+serde_json.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }

@@ -1,0 +1,17 @@
+[package]
+name = "pts-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+pts-asr = { path = "../../../crates/pts-asr" }
+pts-compiler = { path = "../../../crates/pts-compiler" }
+pts-core = { path = "../../../crates/pts-core" }
+pts-win = { path = "../../../crates/pts-win" }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = ["tray-icon"] }
