@@ -13,7 +13,7 @@
   let voiceSpeaking = $state(false);
   let speechSegments = $state(0);
 
-  let waveHeight = $derived(Math.min(16, Math.max(4, Math.round(4 + voiceRms * 130))));
+  const waveHeight = $derived(Math.min(15, Math.max(3, Math.round(3 + voiceRms * 135))));
 
   function fmtElapsed(ms: number): string {
     const secs = Math.floor(ms / 1000);
@@ -55,7 +55,7 @@
           mode = "teach";
           stepCount = evt.step_index;
           totalSteps = evt.total_steps;
-          label = `请直接点击：${evt.intent}`;
+          label = `请直接点击目标：${evt.intent}`;
         } else if (
           evt.phase === "started" ||
           evt.phase === "step_progress" ||
@@ -76,222 +76,262 @@
   });
 </script>
 
-<div class="hud-pill" class:teach={mode === "teach"} class:run={mode === "replay"} data-tauri-drag-region>
-  <span
-    class="dot"
-    class:rec={mode === "record"}
-    class:run={mode === "replay"}
-    class:teach={mode === "teach"}
-  ></span>
+<div
+  class="hud-island"
+  class:teach={mode === "teach"}
+  class:run={mode === "replay"}
+  data-tauri-drag-region
+  role="region"
+  aria-label="PTS 实时状态悬浮胶囊"
+>
+  <div class="orb-wrap" data-tauri-drag-region aria-hidden="true">
+    <span
+      class="orb"
+      class:rec={mode === "record"}
+      class:run={mode === "replay"}
+      class:teach={mode === "teach"}
+    ></span>
+  </div>
 
-  <div class="hud-info" data-tauri-drag-region>
-    <div class="hud-top">
+  <div class="hud-body-col" data-tauri-drag-region>
+    <div class="hud-meta" data-tauri-drag-region>
       {#if mode === "record"}
-        <span class="hud-badge rec">REC</span>
-        <span class="hud-time mono">{fmtElapsed(elapsedMs)}</span>
-        <span class="hud-sep">·</span>
-        <span class="hud-count tabular">{stepCount} 步</span>
+        <span class="mode-tag rec mono">REC</span>
+        <span class="hud-timer mono">{fmtElapsed(elapsedMs)}</span>
+        <span class="sep">·</span>
+        <span class="hud-steps tabular">{stepCount} 步</span>
         {#if voiceActive}
-          <span class="hud-voice" class:speaking={voiceSpeaking} title="语音讲解录音中">
-            <span class="bar" style="height: {Math.max(4, Math.round(waveHeight * 0.62))}px"></span>
-            <span class="bar" style="height: {waveHeight}px"></span>
-            <span class="bar" style="height: {Math.max(4, Math.round(waveHeight * 0.76))}px"></span>
+          <span class="voice-meter" class:speaking={voiceSpeaking} title="边做边说收音中">
+            <span class="v-bar" style={`height: ${Math.max(3, Math.round(waveHeight * 0.55))}px`}></span>
+            <span class="v-bar" style={`height: ${waveHeight}px`}></span>
+            <span class="v-bar" style={`height: ${Math.max(3, Math.round(waveHeight * 0.8))}px`}></span>
+            <span class="v-bar" style={`height: ${Math.max(3, Math.round(waveHeight * 0.48))}px`}></span>
             {#if speechSegments > 0}
-              <span class="voice-cnt tabular">{speechSegments}</span>
+              <span class="seg-count mono">{speechSegments}</span>
             {/if}
           </span>
         {/if}
       {:else if mode === "teach"}
-        <span class="hud-badge teach">示教</span>
-        <span class="hud-count tabular">{stepCount}/{totalSteps} · 点一次即学会</span>
+        <span class="mode-tag teach">断点示教</span>
+        <span class="hud-steps tabular">{stepCount}/{totalSteps} · 点一次即学会</span>
       {:else}
-        <span class="hud-badge run">RUN</span>
-        <span class="hud-count tabular">{stepCount}/{totalSteps}</span>
+        <span class="mode-tag run mono">RUN</span>
+        <span class="hud-steps tabular">步骤 {stepCount}/{totalSteps}</span>
       {/if}
     </div>
-    <div class="hud-label">{label}</div>
+
+    <div class="hud-caption" data-tauri-drag-region>{label}</div>
   </div>
 
   {#if mode === "teach"}
-    <button class="hud-skip" onclick={handleTeachSkip} title="跳过此步继续后续步骤">
+    <button
+      type="button"
+      class="hud-btn skip"
+      onclick={handleTeachSkip}
+      title="跳过当前步骤继续后续流程"
+    >
       跳过
     </button>
   {/if}
 
-  <button class="hud-stop" onclick={handleAction}>
-    <Icons name="stop" size={11} />
+  <button
+    type="button"
+    class="hud-btn stop"
+    class:is-run={mode !== "record"}
+    onclick={handleAction}
+  >
+    <Icons name="stop" size={10} />
     <span>{mode === "record" ? "完成" : "急停"}</span>
   </button>
 </div>
 
 <style>
-  .hud-pill {
+  .hud-island {
     height: 50px;
     margin: 4px;
-    padding: 0 9px 0 14px;
+    padding: 0 8px 0 13px;
     border-radius: 999px;
-    background: #171614;
-    border: 1px solid rgba(255, 255, 255, 0.13);
-    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.11);
-    color: #f7f5f0;
+    background: #0c0f16;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.1);
+    color: #f3f5f9;
     display: flex;
     align-items: center;
-    gap: 11px;
-    transition: border-color 180ms var(--ease-out);
+    gap: 10px;
+    transition: border-color 160ms var(--ease-out);
   }
 
-  .hud-pill.teach {
-    border-color: rgba(245, 158, 11, 0.55);
+  .hud-island.run {
+    border-color: rgba(52, 211, 153, 0.38);
   }
 
-  .hud-pill.run {
-    border-color: rgba(74, 222, 128, 0.32);
+  .hud-island.teach {
+    border-color: rgba(251, 191, 36, 0.55);
   }
 
-  .dot {
-    width: 9px;
-    height: 9px;
-    border-radius: 50%;
+  .orb-wrap {
+    width: 14px;
+    height: 14px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     flex-shrink: 0;
   }
 
-  .dot.rec {
-    background: #ef5335;
-    animation: breathe 1.4s ease-in-out infinite;
+  .orb {
+    width: 8.5px;
+    height: 8.5px;
+    border-radius: 50%;
   }
 
-  .dot.run {
+  .orb.rec {
+    background: #f0523a;
+    box-shadow: 0 0 0 3px rgba(240, 82, 58, 0.24);
+    animation: hudPulse 1.35s ease-in-out infinite;
+  }
+
+  .orb.run {
     background: #34d399;
+    box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.22);
   }
 
-  .dot.teach {
+  .orb.teach {
     background: #fbbf24;
-    animation: breathe 1.05s ease-in-out infinite;
+    box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.26);
+    animation: hudPulse 1s ease-in-out infinite;
   }
 
-  @keyframes breathe {
+  @keyframes hudPulse {
     0%,
     100% {
       opacity: 1;
       transform: scale(1);
     }
     50% {
-      opacity: 0.42;
+      opacity: 0.45;
       transform: scale(0.84);
     }
   }
 
-  .hud-info {
+  .hud-body-col {
     flex: 1;
     min-width: 0;
     display: flex;
     flex-direction: column;
-    gap: 1px;
-    line-height: 1.2;
+    gap: 2px;
+    line-height: 1.18;
   }
 
-  .hud-top {
+  .hud-meta {
     display: flex;
     align-items: center;
-    gap: 6px;
-    font-size: 11px;
+    gap: 5px;
+    font-size: 10.5px;
   }
 
-  .hud-badge {
+  .mode-tag {
     font-weight: 700;
     letter-spacing: 0.05em;
   }
 
-  .hud-badge.rec {
-    color: #ff947d;
+  .mode-tag.rec {
+    color: #ff9482;
   }
 
-  .hud-badge.run {
+  .mode-tag.run {
     color: #6ee7b7;
   }
 
-  .hud-badge.teach {
-    color: #fcd34d;
+  .mode-tag.teach {
+    color: #fde68a;
   }
 
-  .hud-sep {
-    color: rgba(247, 245, 240, 0.35);
+  .sep {
+    color: rgba(243, 245, 249, 0.3);
   }
 
-  .hud-time,
-  .hud-count {
-    color: rgba(247, 245, 240, 0.8);
+  .hud-timer,
+  .hud-steps {
+    color: rgba(243, 245, 249, 0.82);
   }
 
-  .hud-label {
+  .hud-caption {
     font-size: 12px;
     font-weight: 500;
-    color: #f7f5f0;
+    color: #f3f5f9;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
 
-  .hud-voice {
+  .voice-meter {
     display: inline-flex;
     align-items: center;
     gap: 2px;
-    height: 16px;
+    height: 15px;
     padding: 0 6px;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.09);
-    color: rgba(247, 245, 240, 0.7);
-    transition: background 140ms var(--ease-out), color 140ms var(--ease-out);
+    background: rgba(255, 255, 255, 0.08);
+    color: rgba(243, 245, 249, 0.68);
+    transition: background 120ms ease-out, color 120ms ease-out;
   }
 
-  .hud-voice.speaking {
-    background: rgba(52, 211, 153, 0.2);
+  .voice-meter.speaking {
+    background: rgba(52, 211, 153, 0.22);
     color: #6ee7b7;
   }
 
-  .hud-voice .bar {
+  .v-bar {
     width: 2px;
     border-radius: 2px;
     background: currentColor;
-    transition: height 110ms ease-out;
+    transition: height 95ms ease-out;
   }
 
-  .voice-cnt {
-    font-size: 10px;
-    font-weight: 600;
+  .seg-count {
+    font-size: 9.5px;
+    font-weight: 700;
     margin-left: 2px;
   }
 
-  .hud-skip {
-    padding: 6px 10px;
+  .hud-btn {
+    height: 30px;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.12);
-    color: #f7f5f0;
-    font-size: 12px;
-    font-weight: 500;
+    font-size: 11.5px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
     flex-shrink: 0;
-    transition: background 140ms var(--ease-out);
+    transition: background 130ms var(--ease-snappy);
   }
 
-  .hud-skip:hover {
+  .hud-btn.skip {
+    padding: 0 10px;
+    background: rgba(255, 255, 255, 0.12);
+    color: #f3f5f9;
+  }
+
+  .hud-btn.skip:hover {
     background: rgba(255, 255, 255, 0.22);
   }
 
-  .hud-stop {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 6px 12px;
-    border-radius: 999px;
-    background: #d64527;
+  .hud-btn.stop {
+    padding: 0 12px;
+    background: #e03e26;
     color: #ffffff;
-    font-size: 12px;
-    font-weight: 600;
-    flex-shrink: 0;
-    transition: background 140ms var(--ease-out);
   }
 
-  .hud-stop:hover {
-    background: #bc381d;
+  .hud-btn.stop:hover {
+    background: #c5321c;
+  }
+
+  .hud-btn.stop.is-run {
+    background: rgba(239, 68, 68, 0.9);
+  }
+
+  .hud-btn.stop.is-run:hover {
+    background: #dc2626;
   }
 </style>

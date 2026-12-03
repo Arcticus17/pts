@@ -47,8 +47,8 @@
   - **M3.2（标准 MCP Server）**：新增零依赖纯 Rust stdio JSON-RPC 2.0 crate `crates/pts-mcp`（产出 `pts-mcp.exe`），暴露 `pts_list_skills` / `pts_get_skill_guide` / `pts_run_skill` 与动态 `run_skill_<id>` 工具、`pts://skills/<id>/*` 资源、红灯确认拦截与物理急停护栏；设置页支持一键实机握手自检与复制客户端 JSON。
   - **M3.3（Windows 正式安装器与发布说明）**：重新生成多分辨率 Warm Paper Studio 品牌图标（`32x32` / `128x128` / `128x128@2x` / 多帧 `icon.ico`）、NSIS 简体中文/英文 LZMA 打包配置（`tauri.release.conf.json` 同目录打包 `pts-mcp.exe` 侧车）、`scripts/build-release.ps1` 一键发布脚本与 `RELEASE_NOTES.md`。
 - **已定型前端设计体系（请保持一致）**：
-  - 风格：**「暖纸工作台」浅色体系**（`--bg-canvas: #f7f5f0`、`--bg-rail: #efece4`、`--bg-surface: #ffffff`、朱红录制 `--rec: #d64527`、钴蓝变量 `--var-blue: #1a58c7`），遵循 `impeccable` Operate 模式克制原则（无嵌套卡片、无超过 1px 的彩色左边框、无渐变字、无 emoji 图标）。
-  - 组件拆分：`apps/desktop/src/components/{Sidebar,SkillInspector,SettingsPanel,EmptyHero,Lightbox,Icons}.svelte` + 墨黑双层微描边灵动岛悬浮窗 `HudApp.svelte` + 暖纸悬浮快速启动器 `LauncherApp.svelte`；设置页为四栏分 Tab（AI 模型 / 离线语音与麦克风 / 技能存放目录 / 快捷与 MCP）；全局提示为右下角悬浮 Toast。
+  - 风格：**「Precision Studio 极简精密工作台」明暗双主题体系**（见 `design-system/pts-studio/MASTER.md` 与 `apps/desktop/src/theme.ts`，支持浅色 `#f8f9fb` / 深色 `#0b0d12` / 跟随系统三态切换并通过 `pts-theme-changed` 事件跨隔离 WebView2 窗口实时同步；信号朱红录制 `--rec`、电光靛蓝交互 `--accent`、钴蓝变量 `--var-blue`），100% 矢量 SVG 图标（零 emoji）、WCAG AA 对比度与离线本地字体栈（适配严格 CSP）。
+  - 三栏架构与组件拆分：`apps/desktop/src/components/{Sidebar,SkillInspector,RunInspector,SettingsPanel,EmptyHero,Lightbox,Icons}.svelte`（左侧技能库与采集栏 + 中央吸顶命令栏与可筛选步骤时间轴画布 + 右侧可折叠 `Ctrl+B`「运行变量填参 & 实时运行控制台」检查器）+ 曜石黑灵动岛悬浮窗 `HudApp.svelte` + 双主题同步 Spotlight 快速启动器 `LauncherApp.svelte`；设置页为四栏分 Tab（AI 模型 / 离线语音与麦克风 / 技能存放目录 / 快捷与 MCP）；全局提示为右下角可选中悬浮 Toast。
 - **后续演进方向（v1.0+ 候选）**：
   - 定时/条件触发任务与执行历史面板
   - 代码签名与 GitHub Releases 自动构建流水线

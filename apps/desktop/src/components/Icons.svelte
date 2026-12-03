@@ -1,35 +1,48 @@
 <script lang="ts">
+  export type IconName =
+    | "record"
+    | "stop"
+    | "play"
+    | "spark"
+    | "shield"
+    | "trash"
+    | "folder"
+    | "settings"
+    | "check"
+    | "x"
+    | "eye"
+    | "save"
+    | "refresh"
+    | "mic"
+    | "mic-off"
+    | "copy"
+    | "download"
+    | "upload"
+    | "search"
+    | "zoom"
+    | "cpu"
+    | "sliders"
+    | "command"
+    | "plug"
+    | "arrow-left"
+    | "external"
+    | "sun"
+    | "moon"
+    | "monitor"
+    | "panel-right"
+    | "panel-left"
+    | "terminal"
+    | "variable"
+    | "bolt"
+    | "alert"
+    | "chevron-right"
+    | "chevron-down";
+
   let {
     name,
     size = 15,
   }: {
-    name:
-      | "record"
-      | "stop"
-      | "play"
-      | "spark"
-      | "shield"
-      | "trash"
-      | "folder"
-      | "settings"
-      | "check"
-      | "x"
-      | "eye"
-      | "save"
-      | "refresh"
-      | "mic"
-      | "mic-off"
-      | "copy"
-      | "download"
-      | "upload"
-      | "search"
-      | "zoom"
-      | "cpu"
-      | "sliders"
-      | "command"
-      | "plug"
-      | "arrow-left"
-      | "external";
+    name: IconName;
     size?: number;
   } = $props();
 </script>
@@ -40,17 +53,17 @@
   viewBox="0 0 24 24"
   fill="none"
   stroke="currentColor"
-  stroke-width="1.85"
+  stroke-width="1.8"
   stroke-linecap="round"
   stroke-linejoin="round"
   aria-hidden="true"
 >
   {#if name === "record"}
-    <circle cx="12" cy="12" r="7" fill="currentColor" stroke="none" />
+    <circle cx="12" cy="12" r="6.5" fill="currentColor" stroke="none" />
   {:else if name === "stop"}
-    <rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none" />
+    <rect x="6" y="6" width="12" height="12" rx="2.2" fill="currentColor" stroke="none" />
   {:else if name === "play"}
-    <polygon points="7 4 20 12 7 20 7 4" fill="currentColor" stroke="none" />
+    <polygon points="7 4.5 19.5 12 7 19.5 7 4.5" fill="currentColor" stroke="none" />
   {:else if name === "spark"}
     <path d="M12 3l2.2 6.2L20 12l-5.8 2.8L12 21l-2.2-6.2L4 12l5.8-2.8L12 3z" />
   {:else if name === "shield"}
@@ -137,5 +150,36 @@
     <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
     <polyline points="15 3 21 3 21 9" />
     <line x1="10" y1="14" x2="21" y2="3" />
+  {:else if name === "sun"}
+    <circle cx="12" cy="12" r="4" />
+    <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+  {:else if name === "moon"}
+    <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+  {:else if name === "monitor"}
+    <rect x="2" y="3" width="20" height="14" rx="2" />
+    <line x1="8" y1="21" x2="16" y2="21" />
+    <line x1="12" y1="17" x2="12" y2="21" />
+  {:else if name === "panel-right"}
+    <rect x="3" y="3" width="18" height="18" rx="2" />
+    <line x1="15" y1="3" x2="15" y2="21" />
+  {:else if name === "panel-left"}
+    <rect x="3" y="3" width="18" height="18" rx="2" />
+    <line x1="9" y1="3" x2="9" y2="21" />
+  {:else if name === "terminal"}
+    <polyline points="4 17 10 11 4 5" />
+    <line x1="12" y1="19" x2="20" y2="19" />
+  {:else if name === "variable"}
+    <path d="M8 4C6 4 5 5 5 7v3c0 1-1 2-2 2 1 0 2 1 2 2v3c0 2 1 3 3 3" />
+    <path d="M16 4c2 0 3 1 3 3v3c0 1 1 2 2 2-1 0-2 1-2 2v3c0 2-1 3-3 3" />
+  {:else if name === "bolt"}
+    <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+  {:else if name === "alert"}
+    <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+    <line x1="12" y1="9" x2="12" y2="13" />
+    <line x1="12" y1="17" x2="12.01" y2="17" />
+  {:else if name === "chevron-right"}
+    <polyline points="9 18 15 12 9 6" />
+  {:else if name === "chevron-down"}
+    <polyline points="6 9 12 15 18 9" />
   {/if}
 </svg>

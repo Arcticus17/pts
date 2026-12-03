@@ -1,5 +1,7 @@
 <script lang="ts">
   import Icons from "./Icons.svelte";
+  import type { ThemePreference } from "../theme";
+  import { themeLabel } from "../theme";
   import type { SkillSummary } from "../types";
 
   let {
@@ -13,6 +15,8 @@
     voiceEnabled,
     activeSkillsDir,
     launcherHotkey,
+    themePref,
+    onCycleTheme,
     onStartRecord,
     onToggleVoice,
     onSelectSkill,
@@ -32,6 +36,8 @@
     voiceEnabled: boolean;
     activeSkillsDir: string;
     launcherHotkey: string;
+    themePref: ThemePreference;
+    onCycleTheme: () => void;
     onStartRecord: () => void;
     onToggleVoice: () => void;
     onSelectSkill: (dir: string) => void;
@@ -55,75 +61,106 @@
     );
   });
 
+  const themeIcon = $derived(
+    themePref === "light" ? "sun" : themePref === "dark" ? "moon" : "monitor",
+  );
+
   function shortDirLabel(path: string): string {
-    if (!path) return "默认目录";
+    if (!path) return "默认技能目录";
     const cleaned = path.replace(/[\\/]+$/, "");
     const parts = cleaned.split(/[\\/]/).filter(Boolean);
     return parts.slice(-2).join("\\") || cleaned;
   }
 </script>
 
-<aside class="rail">
-  <div class="brand">
-    <div class="brand-mark" aria-hidden="true">
-      <span class="mark-dot"></span>
-      <span class="mark-tri"></span>
+<aside class="rail" aria-label="技能库与主导航">
+  <header class="rail-brand">
+    <div class="brand-left">
+      <div class="brand-mark" aria-hidden="true">
+        <span class="mark-dot"></span>
+        <span class="mark-tri"></span>
+      </div>
+      <div class="brand-copy">
+        <div class="brand-row">
+          <span class="brand-name">PTS</span>
+          <span class="brand-tag mono">STUDIO</span>
+        </div>
+        <span class="brand-sub" class:warn={!elevated}>
+          {elevated ? "管理员就绪 · 0-Token" : "普通权限 · 建议提权"}
+        </span>
+      </div>
     </div>
-    <div class="brand-copy">
-      <span class="brand-name">PTS</span>
-      <span class="brand-sub" class:warn={!elevated}>
-        {elevated ? "Products to Skills" : "普通权限 · 建议管理员"}
-      </span>
-    </div>
-  </div>
 
-  <div class="rec-stack">
     <button
+      type="button"
+      class="icon-btn theme-btn"
+      onclick={onCycleTheme}
+      aria-label={`切换主题（当前：${themeLabel(themePref)}）`}
+      title={`外观主题：${themeLabel(themePref)}（点击切换浅色 / 深色 / 跟随系统）`}
+    >
+      <Icons name={themeIcon} size={15} />
+    </button>
+  </header>
+
+  <section class="capture-pod" aria-label="演示采集控制">
+    <button
+      type="button"
       class="rec-btn"
       class:is-recording={recording}
       onclick={onStartRecord}
       disabled={replaying}
     >
-      <Icons name={recording ? "stop" : "record"} size={14} />
-      <span>{recording ? "停止当前录制" : "开始演示录制"}</span>
+      <span class="rec-led" class:pulse={recording} aria-hidden="true"></span>
+      <span>{recording ? "停止并保存录制" : "开始演示录制"}</span>
     </button>
 
     <button
+      type="button"
       class="voice-toggle"
       class:on={voiceEnabled}
+      aria-pressed={voiceEnabled}
       onclick={onToggleVoice}
       disabled={recording}
-      title="开启后可在演示时边做边说规则，自动与操作时间轴交错对齐"
+      title="开启后可在操作同时口述业务规则，停止录制时离线对齐到对应步骤"
     >
-      <Icons name={voiceEnabled ? "mic" : "mic-off"} size={13} />
-      <span>{voiceEnabled ? "边做边说 · 已开启" : "边做边说 · 已静音"}</span>
+      <div class="voice-left">
+        <Icons name={voiceEnabled ? "mic" : "mic-off"} size={13} />
+        <span>边做边说</span>
+      </div>
+      <span class="voice-pill">{voiceEnabled ? "已开启" : "静音"}</span>
     </button>
-  </div>
+  </section>
 
-  <div class="rail-head">
-    <div class="rail-title">
+  <div class="lib-head">
+    <div class="lib-title">
       <span>技能库</span>
-      {#if skills.length > 0}
-        <span class="rail-count tabular">{skills.length}</span>
-      {/if}
+      <span class="lib-count mono">{skills.length}</span>
     </div>
-    <div class="rail-head-actions">
+    <div class="lib-actions">
       <button
-        class="icon-btn"
+        type="button"
+        class="icon-btn small"
         title="导入 .skill 技能包"
+        aria-label="导入 .skill 技能包"
         onclick={onImportSkill}
         disabled={importing || recording || replaying}
       >
         <Icons name="upload" size={13} />
       </button>
-      <button class="icon-btn" title="刷新列表" onclick={onRefreshSkills}>
+      <button
+        type="button"
+        class="icon-btn small"
+        title="刷新技能列表"
+        aria-label="刷新技能列表"
+        onclick={onRefreshSkills}
+      >
         <Icons name="refresh" size={13} />
       </button>
     </div>
   </div>
 
   {#if skills.length > 0}
-    <div class="search-wrap">
+    <div class="search-box">
       <span class="search-ico" aria-hidden="true">
         <Icons name="search" size={13} />
       </span>
@@ -131,8 +168,8 @@
         class="search-input"
         type="text"
         bind:value={searchQuery}
-        placeholder="筛选技能…"
-        aria-label="筛选技能库"
+        placeholder="搜索名称或描述…"
+        aria-label="搜索技能库"
       />
       {#if searchQuery}
         <button
@@ -147,65 +184,84 @@
     </div>
   {/if}
 
-  <div class="skill-list">
+  <nav class="skill-list" aria-label="已录制技能列表">
     {#if skills.length === 0}
-      <p class="rail-empty">还没有录制任何技能。点上方按钮演示一遍电脑操作，或导入一个 .skill 包。</p>
+      <div class="rail-empty">
+        <p>尚无本地技能</p>
+        <span>点击上方「开始演示录制」操作一遍软件，或导入他人分享的 <code>.skill</code> 包。</span>
+      </div>
     {:else if filteredSkills.length === 0}
-      <p class="rail-empty">没有匹配「{searchQuery}」的技能。</p>
+      <div class="rail-empty">
+        <p>无匹配结果</p>
+        <span>没有匹配「{searchQuery}」的技能。</span>
+      </div>
     {:else}
       {#each filteredSkills as item (item.dir_path)}
+        {@const isActive = selectedDir === item.dir_path && !settingsOpen}
         <button
-          class="skill-row"
-          class:active={selectedDir === item.dir_path && !settingsOpen}
+          type="button"
+          class="skill-item"
+          class:active={isActive}
+          aria-current={isActive ? "page" : undefined}
           onclick={() => onSelectSkill(item.dir_path)}
         >
-          <div class="skill-row-title">{item.name}</div>
-          <div class="skill-row-meta tabular">
-            <span>{item.step_count} 步</span>
+          <div class="skill-item-top">
+            <span class="skill-name">{item.name}</span>
+          </div>
+          <div class="skill-meta tabular">
+            <span class="meta-steps">{item.step_count} 步</span>
             {#if item.input_count > 0}
-              <span class="meta-var">{item.input_count} 变量</span>
+              <span class="meta-chip var">{item.input_count} 变量</span>
             {/if}
             {#if (item.audio_segment_count ?? 0) > 0}
-              <span class="meta-voice" title={`包含 ${item.audio_segment_count} 段语音讲解`}>
+              <span class="meta-chip voice" title={`包含 ${item.audio_segment_count} 段语音讲解`}>
                 <Icons name="mic" size={10} />
                 <span>{item.audio_segment_count}</span>
               </span>
             {/if}
             {#if item.source === "probe-runs"}
-              <span class="meta-tag">探针</span>
+              <span class="meta-chip probe">探针</span>
             {/if}
           </div>
         </button>
       {/each}
     {/if}
-  </div>
+  </nav>
 
-  <div class="rail-foot">
+  <footer class="rail-dock">
     <button
-      class="foot-btn"
+      type="button"
+      class="dock-btn"
       onclick={onOpenLauncher}
       disabled={recording || replaying}
-      title={`唤出悬浮快速启动器（全局快捷键：${launcherHotkey || "未设置"}，窗口内：Ctrl+K）`}
+      title={`唤出悬浮快速启动器（全局：${launcherHotkey || "未设置"}，窗口内：Ctrl+K）`}
     >
       <Icons name="command" size={14} />
-      <span class="dir-text">快速启动器</span>
-      {#if launcherHotkey}
-        <span class="hk-chip mono">{launcherHotkey}</span>
-      {/if}
+      <span class="dock-label">快速启动器</span>
+      <kbd>Ctrl+K</kbd>
     </button>
+
     <button
-      class="foot-btn"
+      type="button"
+      class="dock-btn"
       onclick={onPickSkillsDir}
-      title={`当前技能存放目录：${activeSkillsDir || "自动检测"}\n点击更换存放目录`}
+      title={`当前存放目录：${activeSkillsDir || "自动探测"}\n点击切换目录`}
     >
       <Icons name="folder" size={14} />
-      <span class="dir-text">{shortDirLabel(activeSkillsDir)}</span>
+      <span class="dock-label mono">{shortDirLabel(activeSkillsDir)}</span>
     </button>
-    <button class="foot-btn" class:active={settingsOpen} onclick={onToggleSettings}>
+
+    <button
+      type="button"
+      class="dock-btn"
+      class:active={settingsOpen}
+      onclick={onToggleSettings}
+    >
       <Icons name="settings" size={14} />
-      <span>设置与 MCP</span>
+      <span class="dock-label">设置与 MCP 服务</span>
+      <Icons name="chevron-right" size={13} />
     </button>
-  </div>
+  </footer>
 </aside>
 
 <style>
@@ -214,33 +270,43 @@
     border-right: 1px solid var(--border);
     display: flex;
     flex-direction: column;
-    padding: 16px 12px 12px;
-    gap: 12px;
+    padding: 12px 10px 10px;
+    gap: 10px;
     min-height: 0;
+    user-select: none;
   }
 
-  .brand {
+  .rail-brand {
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 2px 6px 4px;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 2px 4px;
+  }
+
+  .brand-left {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
   }
 
   .brand-mark {
-    width: 30px;
-    height: 30px;
-    border-radius: 8px;
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
     background: var(--ink);
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 4px;
+    gap: 3.5px;
     flex-shrink: 0;
+    box-shadow: var(--shadow-xs);
   }
 
   .mark-dot {
-    width: 7.5px;
-    height: 7.5px;
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
     background: var(--rec);
   }
@@ -248,23 +314,40 @@
   .mark-tri {
     width: 0;
     height: 0;
-    border-left: 6.5px solid var(--bg-canvas);
-    border-top: 4px solid transparent;
-    border-bottom: 4px solid transparent;
+    border-left: 6px solid var(--bg-canvas);
+    border-top: 3.8px solid transparent;
+    border-bottom: 3.8px solid transparent;
   }
 
   .brand-copy {
     display: flex;
     flex-direction: column;
-    line-height: 1.2;
     min-width: 0;
+    line-height: 1.2;
+  }
+
+  .brand-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
   }
 
   .brand-name {
     font-weight: 700;
-    font-size: 15px;
+    font-size: 14px;
     letter-spacing: -0.02em;
     color: var(--ink);
+  }
+
+  .brand-tag {
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    color: var(--ink-muted);
   }
 
   .brand-sub {
@@ -280,101 +363,150 @@
     font-weight: 600;
   }
 
-  .rec-stack {
+  .theme-btn {
+    border: 1px solid transparent;
+  }
+
+  .theme-btn:hover:not(:disabled) {
+    border-color: var(--border);
+    background: var(--bg-surface);
+  }
+
+  .capture-pod {
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 7px;
     display: flex;
     flex-direction: column;
     gap: 6px;
+    box-shadow: var(--shadow-xs);
   }
 
   .rec-btn {
+    height: 36px;
+    border-radius: var(--radius-sm);
+    background: var(--rec);
+    color: #ffffff;
+    font-weight: 600;
+    font-size: 12.5px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 8px;
-    background: var(--rec);
-    color: #ffffff;
-    font-weight: 600;
-    font-size: 13px;
-    padding: 10px 14px;
-    border-radius: 10px;
-    transition: background 150ms var(--ease-out), transform 110ms var(--ease-out);
+    transition: background 140ms var(--ease-snappy);
   }
 
   .rec-btn:hover:not(:disabled) {
     background: var(--rec-hover);
   }
 
-  .rec-btn:active:not(:disabled) {
-    transform: translateY(0.5px);
-  }
-
   .rec-btn.is-recording {
     background: var(--ink);
+    color: var(--bg-canvas);
+  }
+
+  .rec-led {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #ffffff;
+    flex-shrink: 0;
+  }
+
+  .rec-led.pulse {
+    background: var(--rec);
+    animation: ledPulse 1.2s ease-in-out infinite;
+  }
+
+  @keyframes ledPulse {
+    0%,
+    100% {
+      opacity: 1;
+      transform: scale(1);
+    }
+    50% {
+      opacity: 0.4;
+      transform: scale(0.82);
+    }
   }
 
   .voice-toggle {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    width: 100%;
-    padding: 7px 10px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-strong);
-    background: var(--bg-surface);
-    color: var(--ink-secondary);
-    font-size: 12px;
-    font-weight: 500;
-    transition: background 140ms var(--ease-out), border-color 140ms var(--ease-out),
-      color 140ms var(--ease-out);
-  }
-
-  .voice-toggle.on {
-    border-color: var(--safe-border);
-    background: var(--safe-soft);
-    color: var(--safe-ink);
-  }
-
-  .voice-toggle:hover:not(:disabled) {
+    height: 28px;
+    padding: 0 9px;
+    border-radius: var(--radius-xs);
     background: var(--bg-subtle);
-  }
-
-  .voice-toggle.on:hover:not(:disabled) {
-    background: #dff2e8;
-  }
-
-  .rail-head {
+    border: 1px solid transparent;
+    color: var(--ink-secondary);
+    font-size: 11.5px;
+    font-weight: 500;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 4px 4px 0 6px;
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--ink-secondary);
+    transition: background 130ms var(--ease-snappy), border-color 130ms var(--ease-snappy),
+      color 130ms var(--ease-snappy);
   }
 
-  .rail-title {
+  .voice-toggle:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--ink);
+  }
+
+  .voice-toggle.on {
+    background: var(--safe-soft);
+    border-color: var(--safe-border);
+    color: var(--safe-ink);
+  }
+
+  .voice-left {
     display: inline-flex;
     align-items: center;
     gap: 6px;
   }
 
-  .rail-count {
-    font-size: 11px;
+  .voice-pill {
+    font-size: 10.5px;
     font-weight: 600;
-    padding: 0 6px;
-    border-radius: 99px;
-    background: rgba(25, 24, 21, 0.07);
-    color: var(--ink-secondary);
   }
 
-  .rail-head-actions {
+  .lib-head {
     display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 2px 4px 0;
+  }
+
+  .lib-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    color: var(--ink-muted);
+  }
+
+  .lib-count {
+    padding: 0 5px;
+    border-radius: 99px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    color: var(--ink-secondary);
+    font-size: 10.5px;
+  }
+
+  .lib-actions {
+    display: inline-flex;
     align-items: center;
     gap: 2px;
   }
 
-  .search-wrap {
+  .icon-btn.small {
+    width: 26px;
+    height: 26px;
+  }
+
+  .search-box {
     position: relative;
     display: flex;
     align-items: center;
@@ -383,30 +515,27 @@
   .search-ico {
     position: absolute;
     left: 9px;
-    color: var(--ink-muted);
     display: inline-flex;
+    color: var(--ink-muted);
     pointer-events: none;
   }
 
   .search-input {
     width: 100%;
-    padding: 6px 26px 6px 28px;
-    font-size: 12.5px;
-    background: rgba(255, 255, 255, 0.72);
-    border: 1px solid var(--border);
+    height: 30px;
+    padding: 0 26px 0 28px;
+    font-size: 12px;
     border-radius: var(--radius-sm);
-  }
-
-  .search-input:focus {
     background: var(--bg-surface);
+    border: 1px solid var(--border);
   }
 
   .search-clear {
     position: absolute;
-    right: 6px;
+    right: 5px;
     width: 20px;
     height: 20px;
-    border-radius: 5px;
+    border-radius: 4px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -420,126 +549,160 @@
 
   .skill-list {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 2px;
     padding-right: 2px;
   }
 
   .rail-empty {
-    font-size: 12.5px;
-    color: var(--ink-muted);
-    padding: 14px 8px;
-    margin: 0;
-    line-height: 1.55;
-  }
-
-  .skill-row {
-    text-align: left;
-    padding: 9px 11px;
-    border-radius: 9px;
+    margin: 6px 2px;
+    padding: 14px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px dashed var(--border-strong);
+    background: var(--bg-surface);
     display: flex;
     flex-direction: column;
     gap: 4px;
+  }
+
+  .rail-empty p {
+    margin: 0;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  .rail-empty span {
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--ink-muted);
+  }
+
+  .skill-item {
+    position: relative;
+    text-align: left;
+    padding: 8px 10px 8px 12px;
+    border-radius: var(--radius-sm);
     border: 1px solid transparent;
-    transition: background 130ms var(--ease-out), border-color 130ms var(--ease-out);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    transition: background 120ms var(--ease-snappy), border-color 120ms var(--ease-snappy);
   }
 
-  .skill-row:hover {
-    background: rgba(25, 24, 21, 0.05);
+  .skill-item:hover {
+    background: var(--bg-hover);
   }
 
-  .skill-row.active {
+  .skill-item.active {
     background: var(--bg-surface);
     border-color: var(--border-strong);
+    box-shadow: var(--shadow-xs);
   }
 
-  .skill-row-title {
+  .skill-item.active::before {
+    content: "";
+    position: absolute;
+    left: 3px;
+    top: 8px;
+    bottom: 8px;
+    width: 3px;
+    border-radius: 99px;
+    background: var(--accent);
+  }
+
+  .skill-item-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .skill-name {
+    font-size: 12.5px;
     font-weight: 600;
-    font-size: 13px;
     color: var(--ink);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
 
-  .skill-row-meta {
+  .skill-meta {
     display: flex;
     align-items: center;
-    gap: 6px;
+    flex-wrap: wrap;
+    gap: 5px;
     font-size: 11px;
     color: var(--ink-muted);
   }
 
-  .meta-var {
-    color: var(--var-ink);
-    background: var(--var-soft);
-    padding: 0 5px;
-    border-radius: 4px;
-    font-weight: 600;
-  }
-
-  .meta-voice {
+  .meta-chip {
     display: inline-flex;
     align-items: center;
-    gap: 2px;
-    color: var(--safe-ink);
-    background: var(--safe-soft);
+    gap: 3px;
     padding: 0 5px;
     border-radius: 4px;
+    font-size: 10.5px;
     font-weight: 600;
   }
 
-  .meta-tag {
-    background: var(--bg-subtle);
-    color: var(--ink-secondary);
-    padding: 0 5px;
-    border-radius: 4px;
+  .meta-chip.var {
+    background: var(--var-soft);
+    color: var(--var-ink);
   }
 
-  .rail-foot {
+  .meta-chip.voice {
+    background: var(--accent-soft);
+    color: var(--accent-ink);
+  }
+
+  .meta-chip.probe {
+    background: var(--warn-soft);
+    color: var(--warn-ink);
+  }
+
+  .rail-dock {
+    padding-top: 8px;
     border-top: 1px solid var(--border);
-    padding-top: 10px;
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 2px;
   }
 
-  .foot-btn {
-    width: 100%;
+  .dock-btn {
+    height: 32px;
+    padding: 0 9px;
+    border-radius: var(--radius-sm);
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 8px 10px;
-    border-radius: var(--radius-sm);
-    color: var(--ink-secondary);
+    font-size: 12px;
     font-weight: 500;
-    font-size: 12.5px;
-    transition: background 130ms var(--ease-out), color 130ms var(--ease-out);
+    color: var(--ink-secondary);
+    transition: background 120ms var(--ease-snappy), color 120ms var(--ease-snappy);
   }
 
-  .foot-btn:hover,
-  .foot-btn.active {
-    background: var(--bg-surface);
+  .dock-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
     color: var(--ink);
   }
 
-  .dir-text {
+  .dock-btn.active {
+    background: var(--accent-soft);
+    color: var(--accent-ink);
+    font-weight: 600;
+  }
+
+  .dock-label {
     flex: 1;
     min-width: 0;
     text-align: left;
+    white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .hk-chip {
-    font-size: 10px;
-    padding: 1px 5px;
-    border-radius: 4px;
-    background: rgba(25, 24, 21, 0.07);
-    color: var(--ink-muted);
-    flex-shrink: 0;
   }
 </style>

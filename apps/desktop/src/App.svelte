@@ -4,9 +4,17 @@
   import EmptyHero from "./components/EmptyHero.svelte";
   import Icons from "./components/Icons.svelte";
   import Lightbox from "./components/Lightbox.svelte";
+  import RunInspector from "./components/RunInspector.svelte";
   import SettingsPanel from "./components/SettingsPanel.svelte";
   import Sidebar from "./components/Sidebar.svelte";
   import SkillInspector from "./components/SkillInspector.svelte";
+  import {
+    cycleThemePreference,
+    getStoredTheme,
+    mountThemeSync,
+    setThemePreference,
+    type ThemePreference,
+  } from "./theme";
   import type {
     AsrEngineStatus,
     AsrInstallProgress,
@@ -22,6 +30,9 @@
     SkillSummary,
   } from "./types";
 
+  let themePref = $state<ThemePreference>(getStoredTheme());
+  let inspectorOpen = $state(true);
+
   let skills = $state<SkillSummary[]>([]);
   let selectedDir = $state<string | null>(null);
   let skill = $state<SkillPackage | null>(null);
@@ -30,6 +41,7 @@
   let recording = $state(false);
   let compiling = $state(false);
   let replaying = $state(false);
+  let activeReplayStepIndex = $state<number | null>(null);
   let enableHeal = $state(false);
   let settingsOpen = $state(false);
   let toast = $state<{ tone: "info" | "ok" | "err"; text: string } | null>(null);
@@ -81,6 +93,7 @@
   let lightbox = $state<{ src: string; stepNumber: string; caption: string } | null>(null);
 
   const selectedSummary = $derived(skills.find((s) => s.dir_path === selectedDir) ?? null);
+  const showRightInspector = $derived(Boolean(skill) && !settingsOpen && inspectorOpen);
 
   function showToast(tone: "info" | "ok" | "err", text: string) {
     if (toastTimer) {
@@ -88,7 +101,6 @@
       toastTimer = null;
     }
     toast = { tone, text };
-    // Keep error toasts visible until dismissed so users can always read & copy full diagnostics.
     if (tone !== "err") {
       toastTimer = setTimeout(() => {
         toast = null;
@@ -103,6 +115,16 @@
       toastTimer = null;
     }
     toast = null;
+  }
+
+  async function handleSetTheme(next: ThemePreference) {
+    themePref = next;
+    await setThemePreference(next, true);
+  }
+
+  async function handleCycleTheme() {
+    const next = cycleThemePreference(themePref);
+    await handleSetTheme(next);
   }
 
   async function refreshSkills(autoSelectDir?: string | null) {
@@ -128,6 +150,7 @@
     dirty = false;
     thumbnails = {};
     replayLogs = [];
+    activeReplayStepIndex = null;
     pendingConfirm = null;
     try {
       const loaded = await ptsBridge.loadSkill(dir);
@@ -204,6 +227,9 @@
         nextVars[inp.key] = inp.default_value ?? inp.example ?? "";
       }
       varValues = nextVars;
+      if (compiled.inputs.length > 0) {
+        inspectorOpen = true;
+      }
       await refreshSkills(selectedDir);
       showToast(
         "ok",
@@ -292,8 +318,10 @@
       await handleSaveSkill();
     }
     replaying = true;
+    activeReplayStepIndex = 1;
     replayLogs = [];
     pendingConfirm = null;
+    inspectorOpen = true;
     try {
       await ptsBridge.startReplay({
         skillDir: selectedDir,
@@ -303,7 +331,16 @@
       });
     } catch (e) {
       replaying = false;
+      activeReplayStepIndex = null;
       showToast("err", `启动执行失败：${String(e)}`);
+    }
+  }
+
+  async function handleAbortReplay() {
+    try {
+      await ptsBridge.abortReplay();
+    } catch (e) {
+      showToast("err", `中止执行失败：${String(e)}`);
     }
   }
 
@@ -411,7 +448,8 @@
     ];
     varValues = { ...varValues, [key]: initialVal };
     updateTypeText(idx, `{{${key}}}`);
-    showToast("ok", `已设为运行变量 {{${key}}}，以后每次运行可在上方直接填写新内容`);
+    inspectorOpen = true;
+    showToast("ok", `已设为运行变量 {{${key}}}，可在右侧检查器随时修改运行参数`);
   }
 
   async function handleSaveSettings() {
@@ -498,6 +536,20 @@
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
       void handleOpenLauncher();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
+      if (skill && !settingsOpen) {
+        e.preventDefault();
+        inspectorOpen = !inspectorOpen;
+      }
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+      if (skill && dirty && !settingsOpen) {
+        e.preventDefault();
+        void handleSaveSkill();
+      }
     }
   }
 
@@ -618,6 +670,10 @@
   }
 
   onMount(() => {
+    const unTheme = mountThemeSync((pref) => {
+      themePref = pref;
+    });
+
     let unRec: (() => void) | null = null;
     let unRep: (() => void) | null = null;
     let unAsr: (() => void) | null = null;
@@ -670,20 +726,29 @@
       });
 
       unRep = await ptsBridge.onReplayEvent((evt) => {
+        if (evt.step_index > 0) {
+          activeReplayStepIndex = evt.step_index;
+        }
         if (evt.phase === "confirm_required") {
           pendingConfirm = evt;
         } else if (evt.phase === "step_progress") {
           replayLogs = [...replayLogs, evt];
+          if (evt.step_index < evt.total_steps) {
+            activeReplayStepIndex = evt.step_index + 1;
+          }
         } else if (evt.phase === "finished") {
           replaying = false;
+          activeReplayStepIndex = null;
           pendingConfirm = null;
           showToast("ok", evt.detail);
         } else if (evt.phase === "aborted") {
           replaying = false;
+          activeReplayStepIndex = null;
           pendingConfirm = null;
           showToast("info", `已中止：${evt.detail}`);
         } else if (evt.phase === "error") {
           replaying = false;
+          activeReplayStepIndex = null;
           pendingConfirm = null;
           showToast("err", evt.detail);
         }
@@ -692,6 +757,7 @@
 
     return () => {
       if (toastTimer) clearTimeout(toastTimer);
+      unTheme();
       unRec?.();
       unRep?.();
       unAsr?.();
@@ -703,7 +769,7 @@
 
 <svelte:window onkeydown={handleWindowKeydown} />
 
-<div class="studio">
+<div class="workbench" class:with-inspector={showRightInspector}>
   <Sidebar
     {skills}
     {selectedDir}
@@ -715,6 +781,8 @@
     voiceEnabled={settings.voice_enabled}
     {activeSkillsDir}
     launcherHotkey={settings.launcher_hotkey}
+    {themePref}
+    onCycleTheme={handleCycleTheme}
     onStartRecord={handleStartRecord}
     onToggleVoice={toggleVoiceSetting}
     onSelectSkill={selectSkill}
@@ -725,37 +793,43 @@
     onToggleSettings={toggleSettingsPanel}
   />
 
-  <main class="canvas">
+  <main class="stage" aria-label="主工作区">
     {#if !elevated || !homeWritable}
-      <div class="elev-banner" role="status">
-        <div class="elev-copy">
-          <Icons name="shield" size={15} />
+      <div class="sys-banner warn" role="status">
+        <div class="sys-banner-copy">
+          <Icons name="alert" size={15} />
           <span>
             {#if !homeWritable}
-              检测到当前处于受限/沙箱终端（无法写用户目录且全局录制易被拦截），请点击右侧以管理员身份重启。
+              检测到当前处于受限/沙箱目录环境（无法直写用户目录且跨窗口录制易被拦截），建议立即提权重启。
             {:else}
-              当前为普通权限运行，录制管理员软件或跨窗口键盘输入可能被 Windows 拦截。
+              当前以普通权限运行，操作管理员窗口或系统级工具时输入可能被 Windows UIPI 拦截。
             {/if}
           </span>
         </div>
-        <button class="elev-btn" onclick={handleRestartAsAdmin}>以管理员身份重启</button>
+        <button type="button" class="elev-cta" onclick={handleRestartAsAdmin}>
+          以管理员身份重启
+        </button>
       </div>
     {/if}
 
     {#if pendingConfirm}
-      <div class="confirm-banner" role="alert">
-        <div class="confirm-left">
-          <Icons name="shield" size={18} />
+      <div class="sys-banner danger" role="alert">
+        <div class="confirm-copy">
+          <span class="confirm-icon">
+            <Icons name="shield" size={16} />
+          </span>
           <div>
-            <strong>红灯确认 · 第 {pendingConfirm.step_index} 步：{pendingConfirm.intent}</strong>
+            <strong>红灯安全确认 · 第 {pendingConfirm.step_index} 步：{pendingConfirm.intent}</strong>
             <p>{pendingConfirm.confirm_reason}</p>
           </div>
         </div>
-        <div class="confirm-actions">
-          <button class="btn-danger" onclick={() => handleConfirm(false)}>中止运行</button>
-          <button class="btn-primary" onclick={() => handleConfirm(true)}>
-            <Icons name="check" size={14} />
-            <span>批准继续</span>
+        <div class="confirm-btns">
+          <button type="button" class="btn-danger" onclick={() => handleConfirm(false)}>
+            中止运行
+          </button>
+          <button type="button" class="btn-primary" onclick={() => handleConfirm(true)}>
+            <Icons name="check" size={13} />
+            <span>批准并继续</span>
           </button>
         </div>
       </div>
@@ -764,6 +838,8 @@
     {#if settingsOpen}
       <SettingsPanel
         bind:settings
+        {themePref}
+        onSetTheme={handleSetTheme}
         {activeSkillsDir}
         {asrStatus}
         bind:asrMirror
@@ -791,9 +867,10 @@
         onClose={() => (settingsOpen = false)}
       />
     {:else if loadingSkill}
-      <div class="loading-state">
-        <div class="skel-bar w-40"></div>
-        <div class="skel-bar w-65"></div>
+      <div class="skeleton-wrap" aria-busy="true" aria-label="正在加载技能">
+        <div class="skel-line w-35"></div>
+        <div class="skel-line w-55"></div>
+        <div class="skel-card"></div>
         <div class="skel-card"></div>
         <div class="skel-card"></div>
       </div>
@@ -801,28 +878,32 @@
       <EmptyHero
         {recording}
         {importing}
+        launcherHotkey={settings.launcher_hotkey}
+        recordHotkey={settings.record_hotkey}
         onStartRecord={handleStartRecord}
         onImportSkill={handleImportSkill}
+        onOpenSettings={toggleSettingsPanel}
       />
     {:else}
       <SkillInspector
         bind:skill
-        bind:varValues
-        bind:enableHeal
+        {varValues}
         bind:exportBarOpen
         bind:exportRedactText
         bind:exportBlurScreenshots
+        {inspectorOpen}
         {dirty}
         {compiling}
         {replaying}
+        {activeReplayStepIndex}
         {retranscribing}
         {exporting}
         audioSegmentCount={selectedSummary?.audio_segment_count ?? 0}
         {thumbnails}
         {replayLogs}
-        {copiedLogs}
         onMarkDirty={() => (dirty = true)}
         onRun={handleRun}
+        onAbort={handleAbortReplay}
         onCompile={handleCompile}
         onRetranscribe={handleRetranscribeAudio}
         onSave={handleSaveSkill}
@@ -833,23 +914,41 @@
         onRemoveStep={removeStep}
         onUpdateTypeText={updateTypeText}
         onPromoteVar={promoteTextToVariable}
-        onCopyLogs={handleCopyLogs}
+        onToggleInspector={() => (inspectorOpen = !inspectorOpen)}
         onPreviewImage={(payload) => (lightbox = payload)}
       />
     {/if}
   </main>
+
+  {#if showRightInspector && skill}
+    <RunInspector
+      {skill}
+      bind:varValues
+      bind:enableHeal
+      {replaying}
+      {compiling}
+      {replayLogs}
+      {copiedLogs}
+      onRun={handleRun}
+      onAbort={handleAbortReplay}
+      onCopyLogs={handleCopyLogs}
+      onClearLogs={() => (replayLogs = [])}
+      onCollapse={() => (inspectorOpen = false)}
+    />
+  {/if}
 </div>
 
 {#if toast}
   <div
-    class="toast-float"
+    class="toast-card"
     class:ok={toast.tone === "ok"}
     class:err={toast.tone === "err"}
-    role="status"
+    role={toast.tone === "err" ? "alert" : "status"}
     aria-live="polite"
   >
-    <span class="toast-text">{toast.text}</span>
-    <button class="toast-close" onclick={dismissToast} aria-label="关闭提示">
+    <span class="toast-dot" aria-hidden="true"></span>
+    <span class="toast-msg">{toast.text}</span>
+    <button class="toast-close" type="button" onclick={dismissToast} aria-label="关闭通知">
       <Icons name="x" size={14} />
     </button>
   </div>
@@ -865,183 +964,217 @@
 {/if}
 
 <style>
-  .studio {
+  .workbench {
     display: grid;
-    grid-template-columns: 264px 1fr;
+    grid-template-columns: 244px minmax(0, 1fr);
     height: 100vh;
     overflow: hidden;
+    background: var(--bg-canvas);
   }
 
-  .canvas {
+  .workbench.with-inspector {
+    grid-template-columns: 244px minmax(0, 1fr) 316px;
+  }
+
+  .stage {
     overflow-y: auto;
-    padding: 26px 32px 64px;
     display: flex;
     flex-direction: column;
-    gap: 16px;
     min-width: 0;
     min-height: 0;
   }
 
-  .canvas > :global(*) {
+  .stage > :global(*) {
     flex-shrink: 0;
   }
 
-  .elev-banner {
-    max-width: 980px;
-    width: 100%;
-    margin: 0 auto;
+  .sys-banner {
+    margin: 10px 24px 0;
+    padding: 9px 14px;
+    border-radius: var(--radius-sm);
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 10px 14px;
-    border-radius: var(--radius);
-    border: 1px solid var(--warn-border);
-    background: var(--warn-soft);
-    color: var(--warn-ink);
-    font-size: 12.5px;
+    font-size: 12px;
   }
 
-  .elev-copy {
+  .sys-banner.warn {
+    background: var(--warn-soft);
+    border: 1px solid var(--warn-border);
+    color: var(--warn-ink);
+  }
+
+  .sys-banner-copy {
     display: flex;
     align-items: center;
     gap: 8px;
     min-width: 0;
   }
 
-  .elev-btn {
-    padding: 6px 12px;
+  .elev-cta {
+    height: 27px;
+    padding: 0 11px;
     border-radius: var(--radius-xs);
     background: var(--warn);
     color: #ffffff;
-    font-size: 12px;
+    font-size: 11.5px;
     font-weight: 600;
     flex-shrink: 0;
-    transition: background 140ms var(--ease-out);
+    transition: background 130ms var(--ease-snappy);
   }
 
-  .elev-btn:hover {
-    background: var(--warn-ink);
+  .elev-cta:hover {
+    background: var(--warn-hover);
   }
 
-  .confirm-banner {
-    max-width: 980px;
-    width: 100%;
-    margin: 0 auto;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 16px;
-    padding: 14px 16px;
-    border-radius: var(--radius);
+  .sys-banner.danger {
+    padding: 12px 15px;
     background: var(--danger-soft);
     border: 1px solid var(--danger-border);
     color: var(--danger);
   }
 
-  .confirm-left {
+  .confirm-copy {
     display: flex;
     align-items: flex-start;
     gap: 10px;
+    min-width: 0;
   }
 
-  .confirm-left p {
+  .confirm-icon {
+    margin-top: 1px;
+    flex-shrink: 0;
+  }
+
+  .confirm-copy strong {
+    display: block;
+    font-size: 13px;
+  }
+
+  .confirm-copy p {
     margin: 2px 0 0;
-    font-size: 12.5px;
+    font-size: 12px;
     color: var(--danger-ink);
   }
 
-  .confirm-actions {
+  .confirm-btns {
     display: flex;
+    align-items: center;
     gap: 8px;
     flex-shrink: 0;
   }
 
-  .loading-state {
-    max-width: 980px;
+  .skeleton-wrap {
+    max-width: 900px;
     width: 100%;
-    margin: 8px auto 0;
+    margin: 24px auto;
+    padding: 0 24px;
     display: flex;
     flex-direction: column;
     gap: 12px;
   }
 
-  .skel-bar {
-    height: 16px;
-    border-radius: 6px;
-    background: var(--bg-hover);
+  .skel-line,
+  .skel-card {
+    background: var(--bg-subtle);
+    border-radius: var(--radius-sm);
+    animation: skelPulse 1.3s ease-in-out infinite;
   }
 
-  .skel-bar.w-40 {
-    width: 34%;
-    height: 24px;
+  .skel-line {
+    height: 20px;
   }
 
-  .skel-bar.w-65 {
-    width: 58%;
+  .skel-line.w-35 {
+    width: 35%;
+  }
+
+  .skel-line.w-55 {
+    width: 55%;
   }
 
   .skel-card {
     height: 82px;
     border-radius: var(--radius);
-    background: var(--bg-surface);
-    border: 1px solid var(--border);
   }
 
-  /* Elevated floating toast — never causes layout shift on the main canvas */
-  .toast-float {
+  @keyframes skelPulse {
+    0%,
+    100% {
+      opacity: 0.9;
+    }
+    50% {
+      opacity: 0.45;
+    }
+  }
+
+  .toast-card {
     position: fixed;
-    right: 24px;
-    bottom: 22px;
-    z-index: 60;
-    max-width: min(460px, calc(100vw - 48px));
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 11px 14px;
-    border-radius: 11px;
-    background: var(--bg-surface);
+    right: 18px;
+    bottom: 18px;
+    z-index: 100;
+    max-width: min(460px, calc(100vw - 36px));
+    padding: 10px 12px 10px 14px;
+    border-radius: var(--radius);
+    background: var(--bg-elevated);
     border: 1px solid var(--border-strong);
     box-shadow: var(--shadow-float);
-    font-size: 13px;
-    line-height: 1.5;
     color: var(--ink);
-    animation: toastIn 200ms var(--ease-out);
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    font-size: 12.5px;
+    line-height: 1.5;
+    animation: toastSlide 160ms var(--ease-out);
   }
 
-  .toast-float.ok {
-    background: var(--safe-soft);
-    border-color: var(--safe-border);
-    color: var(--safe-ink);
+  .toast-dot {
+    width: 8px;
+    height: 8px;
+    margin-top: 5px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex-shrink: 0;
   }
 
-  .toast-float.err {
-    background: var(--danger-soft);
+  .toast-card.ok .toast-dot {
+    background: var(--safe);
+  }
+
+  .toast-card.err {
     border-color: var(--danger-border);
-    color: var(--danger-ink);
   }
 
-  .toast-text {
+  .toast-card.err .toast-dot {
+    background: var(--danger);
+  }
+
+  .toast-msg {
+    flex: 1;
+    min-width: 0;
     word-break: break-word;
+    overflow-wrap: anywhere;
     user-select: text;
-    -webkit-user-select: text;
   }
 
   .toast-close {
-    opacity: 0.72;
-    padding: 2px;
-    flex-shrink: 0;
+    width: 22px;
+    height: 22px;
     border-radius: 5px;
     display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--ink-muted);
+    flex-shrink: 0;
   }
 
   .toast-close:hover {
-    opacity: 1;
-    background: rgba(25, 24, 21, 0.08);
+    background: var(--bg-hover);
+    color: var(--ink);
   }
 
-  @keyframes toastIn {
+  @keyframes toastSlide {
     from {
       opacity: 0;
       transform: translateY(8px);
@@ -1049,6 +1182,12 @@
     to {
       opacity: 1;
       transform: translateY(0);
+    }
+  }
+
+  @media (max-width: 1020px) {
+    .workbench.with-inspector {
+      grid-template-columns: 224px minmax(0, 1fr) 280px;
     }
   }
 </style>
