@@ -8,7 +8,7 @@ $DesktopDir = Join-Path $RepoRoot "apps\desktop"
 $BinariesDir = Join-Path $DesktopDir "src-tauri\binaries"
 $McpTarget = Join-Path $BinariesDir "pts-mcp-x86_64-pc-windows-msvc.exe"
 
-Write-Host "==> PTS v0.4.0 Windows NSIS 正式安装包构建" -ForegroundColor Cyan
+Write-Host "==> PTS v0.5.0 Windows NSIS 正式安装包构建" -ForegroundColor Cyan
 
 Push-Location $RepoRoot
 try {

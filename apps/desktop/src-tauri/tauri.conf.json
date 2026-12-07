@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/nicholasio/tauri-docs/refs/heads/v2/src/content/docs/_schema/config.schema.json",
   "productName": "PTS",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "identifier": "com.pts.app",
   "build": {
     "frontendDist": "../dist",

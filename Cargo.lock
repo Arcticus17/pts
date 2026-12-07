@@ -2359,7 +2359,7 @@ dependencies = [
 
 [[package]]
 name = "pts-asr"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "pts-core",
  "serde",
@@ -2370,7 +2370,7 @@ dependencies = [
 
 [[package]]
 name = "pts-compiler"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "pts-core",
  "serde",
@@ -2380,7 +2380,7 @@ dependencies = [
 
 [[package]]
 name = "pts-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2389,7 +2389,7 @@ dependencies = [
 
 [[package]]
 name = "pts-desktop"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "pts-asr",
  "pts-compiler",
@@ -2404,7 +2404,7 @@ dependencies = [
 
 [[package]]
 name = "pts-mcp"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "pts-compiler",
  "pts-core",
@@ -2416,7 +2416,7 @@ dependencies = [
 
 [[package]]
 name = "pts-probe"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "pts-asr",
  "pts-compiler",
@@ -2428,7 +2428,7 @@ dependencies = [
 
 [[package]]
 name = "pts-win"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "png 0.17.16",
  "pts-core",
@@ -2439,7 +2439,7 @@ dependencies = [
 
 [[package]]
 name = "pts-workflow"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "pts-compiler",
  "pts-core",
