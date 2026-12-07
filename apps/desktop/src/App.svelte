@@ -4,6 +4,7 @@
   import EmptyHero from "./components/EmptyHero.svelte";
   import Icons from "./components/Icons.svelte";
   import Lightbox from "./components/Lightbox.svelte";
+  import NodeInspector from "./components/NodeInspector.svelte";
   import RunInspector from "./components/RunInspector.svelte";
   import SettingsPanel from "./components/SettingsPanel.svelte";
   import Sidebar from "./components/Sidebar.svelte";
@@ -15,23 +16,37 @@
     setThemePreference,
     type ThemePreference,
   } from "./theme";
+  import {
+    ensureSkillWorkflow,
+    replaceSelectionWithSubskill,
+    syncPackageFromWorkflow,
+  } from "./workflowUtils";
   import type {
     AsrEngineStatus,
     AsrInstallProgress,
     HotkeyBindResult,
+    HumanGatePromptPayload,
     LlmSettings,
     McpProbeReport,
     McpServerInfo,
     MicDeviceInfo,
     MicTestResult,
+    NodeRunState,
+    PatchSummary,
     ReplayEventPayload,
     SkillPackage,
     SkillStep,
     SkillSummary,
+    WorkflowGraph,
   } from "./types";
 
   let themePref = $state<ThemePreference>(getStoredTheme());
   let inspectorOpen = $state(true);
+  let viewMode = $state<"canvas" | "list">("canvas");
+  let selectedNodeId = $state<string | null>(null);
+  let nodeRunStates = $state<Record<string, NodeRunState>>({});
+  let skillPatches = $state<Record<string, PatchSummary>>({});
+  let workflowOutputs = $state<Record<string, unknown> | null>(null);
 
   let skills = $state<SkillSummary[]>([]);
   let selectedDir = $state<string | null>(null);
@@ -51,6 +66,9 @@
   let replayLogs = $state<ReplayEventPayload[]>([]);
   let copiedLogs = $state(false);
   let pendingConfirm = $state<ReplayEventPayload | null>(null);
+  let pendingHumanGate = $state<HumanGatePromptPayload | null>(null);
+  let humanGateValues = $state<Record<string, string>>({});
+  let extractModal = $state<{ nodeIds: string[]; name: string; busy: boolean } | null>(null);
   let settings = $state<LlmSettings>({
     provider: "deepseek",
     base_url: "https://api.deepseek.com/v1",
@@ -130,10 +148,15 @@
   async function refreshSkills(autoSelectDir?: string | null) {
     try {
       skills = await ptsBridge.listSkills();
-      const target = autoSelectDir ?? selectedDir ?? skills[0]?.dir_path ?? null;
+      const target =
+        autoSelectDir ??
+        selectedDir ??
+        skills.find((s) => !s.archived)?.dir_path ??
+        skills[0]?.dir_path ??
+        null;
       if (target && skills.some((s) => s.dir_path === target)) {
         await selectSkill(target);
-      } else if (skills.length === 0) {
+      } else {
         selectedDir = null;
         skill = null;
       }
@@ -148,12 +171,17 @@
     exportBarOpen = false;
     loadingSkill = true;
     dirty = false;
+    selectedNodeId = null;
+    nodeRunStates = {};
+    skillPatches = {};
+    workflowOutputs = null;
     thumbnails = {};
     replayLogs = [];
     activeReplayStepIndex = null;
     pendingConfirm = null;
     try {
       const loaded = await ptsBridge.loadSkill(dir);
+      loaded.workflow = ensureSkillWorkflow(loaded);
       skill = loaded;
       const nextVars: Record<string, string> = {};
       for (const inp of loaded.inputs) {
@@ -161,6 +189,11 @@
       }
       varValues = nextVars;
       void loadThumbnails(dir, loaded.steps);
+      void ptsBridge.getSkillPatches(dir).then((patches) => {
+        if (selectedDir === dir) {
+          skillPatches = patches;
+        }
+      });
     } catch (e) {
       showToast("err", `读取 Skill 失败：${String(e)}`);
     } finally {
@@ -205,6 +238,36 @@
     }
   }
 
+  async function handleRecordBranch(target: {
+    edgeId?: string;
+    sourceNodeId: string;
+    sourceHandle: string;
+    targetNodeId?: string;
+    targetHandle?: string;
+    parentLoopId?: string | null;
+  }) {
+    if (!selectedDir || !skill || recording || replaying) return;
+    dismissToast();
+    if (dirty) {
+      await handleSaveSkill();
+    }
+    try {
+      recording = true;
+      await ptsBridge.startRecording(undefined, settings.voice_enabled, {
+        parent_skill_dir: selectedDir,
+        edge_id: target.edgeId ?? null,
+        source_node_id: target.sourceNodeId,
+        source_handle: target.sourceHandle,
+        target_node_id: target.targetNodeId ?? null,
+        target_handle: target.targetHandle ?? null,
+        parent_loop_id: target.parentLoopId ?? null,
+      });
+    } catch (e) {
+      recording = false;
+      showToast("err", `启动局部插录失败：${String(e)}`);
+    }
+  }
+
   async function toggleVoiceSetting() {
     settings = { ...settings, voice_enabled: !settings.voice_enabled };
     try {
@@ -245,21 +308,65 @@
   async function handleSaveSkill() {
     if (!selectedDir || !skill) return;
     try {
-      await ptsBridge.saveSkill(selectedDir, skill);
+      const synced = syncPackageFromWorkflow(skill);
+      skill = synced;
+      const nextVars = { ...varValues };
+      for (const inp of synced.inputs) {
+        if (!(inp.key in nextVars)) {
+          nextVars[inp.key] = inp.default_value ?? inp.example ?? "";
+        }
+      }
+      varValues = nextVars;
+      await ptsBridge.saveSkill(selectedDir, synced);
       dirty = false;
       await refreshSkills(selectedDir);
-      showToast("ok", "已保存 skill.json 并重新渲染 SKILL.md");
+      showToast("ok", "已保存 skill.json (v2 Workflow) 并重新渲染 SKILL.md");
     } catch (e) {
       showToast("err", `保存失败：${String(e)}`);
     }
   }
 
-  async function handleDeleteSkill() {
-    if (!selectedDir || !skill) return;
+  async function handleCreateBlankWorkflow() {
+    if (recording || replaying) return;
     try {
-      const msg = await ptsBridge.deleteSkill(selectedDir);
-      selectedDir = null;
-      skill = null;
+      const dir = await ptsBridge.createBlankWorkflow("新工作流");
+      viewMode = "canvas";
+      await refreshSkills(dir);
+      showToast("ok", "已创建空白 Workflow，可直接在画布上添加节点与连线");
+    } catch (e) {
+      showToast("err", `创建空白工作流失败：${String(e)}`);
+    }
+  }
+
+  async function handleArchiveSkill(dirPath: string, archived: boolean) {
+    try {
+      await ptsBridge.setSkillArchived(dirPath, archived);
+      const itemName = skills.find((s) => s.dir_path === dirPath)?.name || "该技能";
+      if (archived && selectedDir === dirPath) {
+        selectedDir = null;
+        skill = null;
+      }
+      await refreshSkills(archived ? null : dirPath);
+      showToast(
+        "ok",
+        archived
+          ? `已归档「${itemName}」（磁盘文件与 SubSkill 引用已保留，可在顶部「归档」切回查看恢复）`
+          : `已取消归档「${itemName}」，已恢复至活跃技能库`,
+      );
+    } catch (e) {
+      showToast("err", `操作失败：${String(e)}`);
+    }
+  }
+
+  async function handleDeleteSkill(targetDir?: string) {
+    const dir = targetDir ?? selectedDir;
+    if (!dir) return;
+    try {
+      const msg = await ptsBridge.deleteSkill(dir);
+      if (selectedDir === dir) {
+        selectedDir = null;
+        skill = null;
+      }
       await refreshSkills(null);
       showToast("ok", msg || "已删除该 Skill");
     } catch (e) {
@@ -275,9 +382,13 @@
       if (!report) return;
       settingsOpen = false;
       await refreshSkills(report.skill_dir);
+      const subTxt =
+        (report.subskills_imported ?? 0) > 0
+          ? `（含 ${report.subskills_imported} 个依赖子技能）`
+          : "";
       showToast(
         "ok",
-        `已导入技能「${report.skill_name}」（${report.step_count} 步），可直接运行或编辑`,
+        `已导入技能「${report.skill_name}」（${report.step_count} 步）${subTxt}，可直接运行或编辑`,
       );
     } catch (e) {
       showToast("err", `导入 .skill 失败：${String(e)}`);
@@ -301,9 +412,13 @@
       if (!report) return;
       exportBarOpen = false;
       const kb = Math.max(1, Math.round(report.total_bytes / 1024));
+      const subTxt =
+        (report.subskills_bundled ?? 0) > 0
+          ? `、连同打包 ${report.subskills_bundled} 个子技能`
+          : "";
       showToast(
         "ok",
-        `已导出 .skill（${kb} KB，脱敏 ${report.redacted_fields} 处文本、模糊 ${report.blurred_images} 张背景截图）：${report.output_path}`,
+        `已导出 .skill（${kb} KB，脱敏 ${report.redacted_fields} 处文本、模糊 ${report.blurred_images} 张背景截图${subTxt}）：${report.output_path}`,
       );
     } catch (e) {
       showToast("err", `导出 .skill 失败：${String(e)}`);
@@ -312,7 +427,10 @@
     }
   }
 
-  async function handleRun(dryRun: boolean) {
+  async function handleRun(
+    dryRun: boolean,
+    opts?: { startNodeId?: string | null; singleNodeOnly?: boolean },
+  ) {
     if (!selectedDir || !skill || replaying) return;
     if (dirty) {
       await handleSaveSkill();
@@ -320,7 +438,12 @@
     replaying = true;
     activeReplayStepIndex = 1;
     replayLogs = [];
+    nodeRunStates = {};
+    workflowOutputs = null;
     pendingConfirm = null;
+    if (!opts?.singleNodeOnly) {
+      selectedNodeId = null;
+    }
     inspectorOpen = true;
     try {
       await ptsBridge.startReplay({
@@ -328,6 +451,8 @@
         dryRun,
         heal: enableHeal,
         vars: { ...varValues },
+        startNodeId: opts?.startNodeId ?? null,
+        singleNodeOnly: opts?.singleNodeOnly ?? false,
       });
     } catch (e) {
       replaying = false;
@@ -389,19 +514,109 @@
     await ptsBridge.respondConfirmation(approved);
   }
 
+  async function handleHumanGateRespond(approved: boolean) {
+    const gate = pendingHumanGate;
+    pendingHumanGate = null;
+    if (!gate || !approved) {
+      await ptsBridge.respondHumanGate(false, {});
+      return;
+    }
+    const parsed: Record<string, unknown> = {};
+    for (const fld of gate.input_fields) {
+      const raw = humanGateValues[fld.key] ?? "";
+      if (fld.var_type === "number") {
+        const num = Number(raw);
+        parsed[fld.key] = Number.isFinite(num) && raw.trim() !== "" ? num : raw;
+      } else if (fld.var_type === "boolean") {
+        const low = raw.trim().toLowerCase();
+        parsed[fld.key] = low === "true" || low === "1" || low === "是";
+      } else if (fld.var_type === "list") {
+        try {
+          const j = JSON.parse(raw);
+          parsed[fld.key] = Array.isArray(j) ? j : [raw];
+        } catch {
+          parsed[fld.key] = raw
+            .split(/[\n,]/)
+            .map((x) => x.trim())
+            .filter(Boolean);
+        }
+      } else {
+        parsed[fld.key] = raw;
+      }
+    }
+    await ptsBridge.respondHumanGate(true, parsed);
+  }
+
+  function handleOpenExtractSubskill(nodeIds: string[]) {
+    if (!skill || !selectedDir || nodeIds.length === 0) return;
+    extractModal = {
+      nodeIds,
+      name: `${skill.name}-子流程`,
+      busy: false,
+    };
+  }
+
+  async function handleSubmitExtractSubskill() {
+    if (!skill || !selectedDir || !extractModal || extractModal.busy) return;
+    const modal = extractModal;
+    extractModal = { ...modal, busy: true };
+    try {
+      const currentGraph = skill.workflow ?? ensureSkillWorkflow(skill);
+      const res = await ptsBridge.extractSubskill({
+        parentSkillDir: selectedDir,
+        name: modal.name.trim() || "抽离子技能",
+        nodeIds: modal.nodeIds,
+        graph: currentGraph,
+      });
+      const nextGraph = replaceSelectionWithSubskill(currentGraph, modal.nodeIds, res);
+      skill = syncPackageFromWorkflow({ ...skill, workflow: nextGraph });
+      dirty = true;
+      selectedNodeId = nextGraph.nodes.find(
+        (n) => n.kind.type === "sub_skill" && n.kind.skill_id === res.child_id,
+      )?.id ?? null;
+      skills = await ptsBridge.listSkills();
+      extractModal = null;
+      showToast("ok", `已抽离并保存子技能「${res.child_name}」，主画布已替换为 SubSkill 节点（请记得保存主流程）`);
+    } catch (e) {
+      extractModal = { ...modal, busy: false };
+      showToast("err", `抽离子技能失败：${String(e)}`);
+    }
+  }
+
   function toggleStepSafety(idx: number) {
     if (!skill) return;
     const step = skill.steps[idx];
-    step.safety =
+    const nextSafety =
       step.safety.level === "safe"
-        ? { level: "confirm_before", reason: "已手动设为红灯确认点，执行前暂停确认" }
-        : { level: "safe" };
+        ? { level: "confirm_before" as const, reason: "已手动设为红灯确认点，执行前暂停确认" }
+        : { level: "safe" as const };
+    step.safety = nextSafety;
+    if (skill.workflow) {
+      skill.workflow = {
+        ...skill.workflow,
+        nodes: skill.workflow.nodes.map((n) =>
+          n.kind.type === "ui_action" && n.kind.step.id === step.id
+            ? { ...n, kind: { ...n.kind, step: { ...n.kind.step, safety: nextSafety } } }
+            : n,
+        ),
+      };
+    }
     dirty = true;
   }
 
   function removeStep(idx: number) {
     if (!skill) return;
+    const removed = skill.steps[idx];
     skill.steps = skill.steps.filter((_, i) => i !== idx);
+    if (skill.workflow && removed) {
+      skill.workflow = {
+        ...skill.workflow,
+        nodes: skill.workflow.nodes.filter((n) => n.id !== removed.id),
+        edges: skill.workflow.edges.filter(
+          (e) => e.source !== removed.id && e.target !== removed.id,
+        ),
+      };
+    }
     dirty = true;
   }
 
@@ -414,7 +629,51 @@
       const preview = nextText.length > 32 ? `${nextText.slice(0, 32)}…` : nextText;
       step.intent = step.intent.replace(/输入「[^」]*」/, `输入「${preview}」`);
     }
+    if (skill.workflow) {
+      skill.workflow = {
+        ...skill.workflow,
+        nodes: skill.workflow.nodes.map((n) =>
+          n.kind.type === "ui_action" && n.kind.step.id === step.id
+            ? {
+                ...n,
+                label: step.intent,
+                kind: {
+                  ...n.kind,
+                  step: {
+                    ...n.kind.step,
+                    intent: step.intent,
+                    action: { type: "type_text", text: nextText },
+                  },
+                },
+              }
+            : n,
+        ),
+      };
+    }
     dirty = true;
+  }
+
+  function promoteNodeToVariable(nodeId: string) {
+    if (!skill) return;
+    const synced = syncPackageFromWorkflow(skill);
+    skill = synced;
+    const idx = synced.steps.findIndex((s) => s.id === nodeId);
+    if (idx >= 0) {
+      promoteTextToVariable(idx);
+    }
+  }
+
+  async function handleClearPatch(stepId: string) {
+    if (!selectedDir) return;
+    try {
+      await ptsBridge.clearStepPatch(selectedDir, stepId);
+      const next = { ...skillPatches };
+      delete next[stepId];
+      skillPatches = next;
+      showToast("ok", `已清除 ${stepId} 的本地示教补丁，将恢复使用原始录制定位`);
+    } catch (e) {
+      showToast("err", `清除补丁失败：${String(e)}`);
+    }
   }
 
   function promoteTextToVariable(idx: number) {
@@ -446,6 +705,32 @@
         default_value: initialVal || null,
       },
     ];
+    if (skill.workflow) {
+      skill.workflow = {
+        ...skill.workflow,
+        nodes: skill.workflow.nodes.map((n) =>
+          n.kind.type === "start"
+            ? {
+                ...n,
+                kind: {
+                  ...n.kind,
+                  inputs: [
+                    ...n.kind.inputs,
+                    {
+                      key,
+                      label: `第 ${idx + 1} 步输入文本`,
+                      var_type: "string",
+                      example: initialVal || null,
+                      default_value: initialVal || null,
+                      required: false,
+                    },
+                  ],
+                },
+              }
+            : n,
+        ),
+      };
+    }
     varValues = { ...varValues, [key]: initialVal };
     updateTypeText(idx, `{{${key}}}`);
     inspectorOpen = true;
@@ -676,6 +961,8 @@
 
     let unRec: (() => void) | null = null;
     let unRep: (() => void) | null = null;
+    let unWf: (() => void) | null = null;
+    let unGate: (() => void) | null = null;
     let unAsr: (() => void) | null = null;
     let unOpenSkill: (() => void) | null = null;
     let unHotkeys: (() => void) | null = null;
@@ -740,17 +1027,95 @@
           replaying = false;
           activeReplayStepIndex = null;
           pendingConfirm = null;
+          pendingHumanGate = null;
           showToast("ok", evt.detail);
         } else if (evt.phase === "aborted") {
           replaying = false;
           activeReplayStepIndex = null;
           pendingConfirm = null;
+          pendingHumanGate = null;
           showToast("info", `已中止：${evt.detail}`);
         } else if (evt.phase === "error") {
           replaying = false;
           activeReplayStepIndex = null;
           pendingConfirm = null;
+          pendingHumanGate = null;
           showToast("err", evt.detail);
+        }
+      });
+
+      unGate = await ptsBridge.onHumanGateRequired((payload) => {
+        const initVals: Record<string, string> = {};
+        for (const fld of payload.input_fields) {
+          initVals[fld.key] = fld.default_value ?? fld.example ?? "";
+        }
+        humanGateValues = initVals;
+        pendingHumanGate = payload;
+      });
+
+      unWf = await ptsBridge.onWorkflowEvent((evt) => {
+        if (evt.phase === "started") {
+          nodeRunStates = {};
+          workflowOutputs = null;
+        } else if (evt.phase === "node_start" && evt.node_id) {
+          nodeRunStates = {
+            ...nodeRunStates,
+            [evt.node_id]: {
+              status: "running",
+              latency_ms: 0,
+              tier: "",
+              detail: evt.detail,
+            },
+          };
+        } else if (evt.phase === "node_finish" && evt.node_id) {
+          const st =
+            evt.tier === "Skipped" || evt.tier === "SkipOnError"
+              ? "skipped"
+              : evt.tier === "Failed"
+                ? "failed"
+                : "success";
+          nodeRunStates = {
+            ...nodeRunStates,
+            [evt.node_id]: {
+              status: st,
+              latency_ms: evt.latency_ms,
+              tier: evt.tier,
+              detail: evt.detail,
+              inputs_snapshot: evt.inputs_snapshot,
+              outputs_snapshot: evt.outputs_snapshot,
+            },
+          };
+        } else if (evt.phase === "finished" || evt.phase === "error" || evt.phase === "aborted") {
+          if (evt.phase === "finished") {
+            if (
+              evt.outputs_snapshot &&
+              typeof evt.outputs_snapshot === "object" &&
+              !Array.isArray(evt.outputs_snapshot)
+            ) {
+              workflowOutputs = evt.outputs_snapshot as Record<string, unknown>;
+            }
+          } else {
+            // Ensure any node still marked running transitions to failed/aborted when run ends.
+            const updated: Record<string, NodeRunState> = {};
+            for (const [nid, st] of Object.entries(nodeRunStates)) {
+              updated[nid] =
+                st.status === "running"
+                  ? {
+                      ...st,
+                      status: "failed",
+                      tier: evt.phase === "aborted" ? "Aborted" : "Failed",
+                      detail: evt.detail,
+                    }
+                  : st;
+            }
+            nodeRunStates = updated;
+          }
+          if (selectedDir) {
+            const dir = selectedDir;
+            void ptsBridge.getSkillPatches(dir).then((patches) => {
+              if (selectedDir === dir) skillPatches = patches;
+            });
+          }
         }
       });
     })();
@@ -760,6 +1125,8 @@
       unTheme();
       unRec?.();
       unRep?.();
+      unWf?.();
+      unGate?.();
       unAsr?.();
       unOpenSkill?.();
       unHotkeys?.();
@@ -786,14 +1153,21 @@
     onStartRecord={handleStartRecord}
     onToggleVoice={toggleVoiceSetting}
     onSelectSkill={selectSkill}
+    onCreateBlankWorkflow={handleCreateBlankWorkflow}
     onImportSkill={handleImportSkill}
     onRefreshSkills={() => refreshSkills()}
+    onArchiveSkill={handleArchiveSkill}
+    onDeleteSkill={(dir) => handleDeleteSkill(dir)}
     onOpenLauncher={handleOpenLauncher}
     onPickSkillsDir={() => handlePickSkillsDir(true)}
     onToggleSettings={toggleSettingsPanel}
   />
 
-  <main class="stage" aria-label="主工作区">
+  <main
+    class="stage"
+    class:canvas-stage={Boolean(skill) && !settingsOpen && !loadingSkill && viewMode === "canvas"}
+    aria-label="主工作区"
+  >
     {#if !elevated || !homeWritable}
       <div class="sys-banner warn" role="status">
         <div class="sys-banner-copy">
@@ -832,6 +1206,65 @@
             <span>批准并继续</span>
           </button>
         </div>
+      </div>
+    {/if}
+
+    {#if pendingHumanGate}
+      <div class="sys-banner gate" role="dialog" aria-label="人工介入节点">
+        <div class="gate-head">
+          <div class="confirm-copy">
+            <span class="confirm-icon">
+              <Icons name="user-check" size={16} />
+            </span>
+            <div>
+              <strong>
+                人工介入卡点 · {pendingHumanGate.node_label}（第 {pendingHumanGate.step_index}/{pendingHumanGate.total_steps} 步）
+              </strong>
+              <p>{pendingHumanGate.prompt || "请核对或补充下方变量后点击继续执行。"}</p>
+            </div>
+          </div>
+          <div class="confirm-btns">
+            <button
+              type="button"
+              class="btn-danger"
+              onclick={() => handleHumanGateRespond(false)}
+            >
+              中止运行
+            </button>
+            <button
+              type="button"
+              class="btn-primary"
+              onclick={() => handleHumanGateRespond(true)}
+            >
+              <Icons name="check" size={13} />
+              <span>{pendingHumanGate.mode === "input_vars" ? "提交变量并继续" : "批准并继续"}</span>
+            </button>
+          </div>
+        </div>
+        {#if pendingHumanGate.mode === "input_vars" && pendingHumanGate.input_fields.length > 0}
+          <div class="gate-fields">
+            {#each pendingHumanGate.input_fields as fld (fld.key)}
+              <label class="gate-field">
+                <span>
+                  {fld.label || fld.key}
+                  <code class="mono">{fld.key}</code>
+                </span>
+                {#if fld.var_type === "boolean"}
+                  <select bind:value={humanGateValues[fld.key]}>
+                    <option value="true">true（是）</option>
+                    <option value="false">false（否）</option>
+                  </select>
+                {:else}
+                  <input
+                    type={fld.var_type === "number" ? "number" : "text"}
+                    bind:value={humanGateValues[fld.key]}
+                    placeholder={fld.example ?? fld.default_value ?? `请输入 ${fld.label || fld.key}`}
+                  />
+                {/if}
+              </label>
+            {/each}
+          </div>
+        {/if}
       </div>
     {/if}
 
@@ -887,6 +1320,14 @@
     {:else}
       <SkillInspector
         bind:skill
+        bind:viewMode
+        bind:selectedNodeId={
+          () => selectedNodeId,
+          (id) => {
+            selectedNodeId = id;
+            if (id) inspectorOpen = true;
+          }
+        }
         {varValues}
         bind:exportBarOpen
         bind:exportRedactText
@@ -901,6 +1342,8 @@
         audioSegmentCount={selectedSummary?.audio_segment_count ?? 0}
         {thumbnails}
         {replayLogs}
+        {nodeRunStates}
+        {skillPatches}
         onMarkDirty={() => (dirty = true)}
         onRun={handleRun}
         onAbort={handleAbortReplay}
@@ -916,25 +1359,69 @@
         onPromoteVar={promoteTextToVariable}
         onToggleInspector={() => (inspectorOpen = !inspectorOpen)}
         onPreviewImage={(payload) => (lightbox = payload)}
+        onToast={showToast}
+        onExtractSubskill={handleOpenExtractSubskill}
+        onRecordBranch={handleRecordBranch}
       />
     {/if}
   </main>
 
   {#if showRightInspector && skill}
-    <RunInspector
-      {skill}
-      bind:varValues
-      bind:enableHeal
-      {replaying}
-      {compiling}
-      {replayLogs}
-      {copiedLogs}
-      onRun={handleRun}
-      onAbort={handleAbortReplay}
-      onCopyLogs={handleCopyLogs}
-      onClearLogs={() => (replayLogs = [])}
-      onCollapse={() => (inspectorOpen = false)}
-    />
+    {@const activeSkill = skill}
+    {#if selectedNodeId && viewMode === "canvas"}
+      <NodeInspector
+        bind:skill={
+          () => activeSkill,
+          (next) => (skill = next)
+        }
+        bind:graph={
+          () => activeSkill.workflow ?? ensureSkillWorkflow(activeSkill),
+          (next: WorkflowGraph) => {
+            skill = syncPackageFromWorkflow({ ...activeSkill, workflow: next });
+          }
+        }
+        nodeId={selectedNodeId}
+        {skills}
+        {replaying}
+        {thumbnails}
+        {skillPatches}
+        runState={nodeRunStates[selectedNodeId]}
+        onMarkDirty={() => (dirty = true)}
+        onBackToRun={() => (selectedNodeId = null)}
+        onRunFromNode={(nid) => handleRun(false, { startNodeId: nid })}
+        onRunSingleNode={(nid) =>
+          handleRun(false, { startNodeId: nid, singleNodeOnly: true })}
+        onPromoteNodeVar={promoteNodeToVariable}
+        onClearPatch={handleClearPatch}
+        onPreviewImage={(payload) => (lightbox = payload)}
+        onRecordFromPort={(sourceNodeId, sourceHandle, parentLoopId) =>
+          handleRecordBranch({ sourceNodeId, sourceHandle, parentLoopId })}
+      />
+    {:else}
+      <RunInspector
+        {skill}
+        bind:varValues
+        bind:enableHeal
+        {replaying}
+        {compiling}
+        {replayLogs}
+        {workflowOutputs}
+        {copiedLogs}
+        onRun={(dry) => handleRun(dry)}
+        onAbort={handleAbortReplay}
+        onCopyLogs={handleCopyLogs}
+        onClearLogs={() => {
+          replayLogs = [];
+          nodeRunStates = {};
+          workflowOutputs = null;
+        }}
+        onSelectNode={(nid) => {
+          viewMode = "canvas";
+          selectedNodeId = nid;
+        }}
+        onCollapse={() => (inspectorOpen = false)}
+      />
+    {/if}
   {/if}
 </div>
 
@@ -963,6 +1450,60 @@
   />
 {/if}
 
+{#if extractModal}
+  <div
+    class="modal-backdrop"
+    role="presentation"
+    onclick={() => {
+      if (!extractModal?.busy) extractModal = null;
+    }}
+  >
+    <div
+      class="modal-card"
+      role="dialog"
+      aria-modal="true"
+      aria-label="抽离为可复用子技能"
+      tabindex="-1"
+      onclick={(e) => e.stopPropagation()}
+      onkeydown={(e) => {
+        if (e.key === "Escape" && !extractModal?.busy) extractModal = null;
+      }}
+    >
+      <h3>抽离为独立子技能 (SubSkill)</h3>
+      <p class="modal-desc">
+        将所选 {extractModal.nodeIds.length} 个节点（及内部截图资产、上下游变量接口）保存为一个新技能，并在当前画布中自动替换为单个 SubSkill 调用节点。
+      </p>
+      <label class="modal-label">
+        <span>子技能名称</span>
+        <input
+          type="text"
+          bind:value={extractModal.name}
+          placeholder="例如：登录后台 / 搜索并提取结果"
+          disabled={extractModal.busy}
+        />
+      </label>
+      <div class="modal-actions">
+        <button
+          type="button"
+          class="btn-secondary"
+          disabled={extractModal.busy}
+          onclick={() => (extractModal = null)}
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          class="btn-primary"
+          disabled={extractModal.busy}
+          onclick={handleSubmitExtractSubskill}
+        >
+          {extractModal.busy ? "正在抽离保存…" : "确认抽离并替换"}
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
+
 <style>
   .workbench {
     display: grid;
@@ -982,6 +1523,10 @@
     flex-direction: column;
     min-width: 0;
     min-height: 0;
+  }
+
+  .stage.canvas-stage {
+    overflow: hidden;
   }
 
   .stage > :global(*) {
@@ -1189,5 +1734,123 @@
     .workbench.with-inspector {
       grid-template-columns: 224px minmax(0, 1fr) 280px;
     }
+  }
+
+  .sys-banner.gate {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 13px 16px;
+    background: var(--warn-soft);
+    border: 1px solid var(--warn-border);
+    color: var(--warn-ink);
+  }
+
+  .gate-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .gate-fields {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+    gap: 10px;
+    padding-top: 8px;
+    border-top: 1px dashed var(--warn-border);
+  }
+
+  .gate-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 11.5px;
+    color: var(--ink);
+  }
+
+  .gate-field span {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+  }
+
+  .gate-field code {
+    font-size: 10px;
+    opacity: 0.78;
+  }
+
+  .gate-field input,
+  .gate-field select {
+    height: 30px;
+    padding: 0 9px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-surface);
+    color: var(--ink);
+    font-size: 12px;
+  }
+
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    background: rgba(10, 12, 18, 0.5);
+    backdrop-filter: blur(4px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+
+  .modal-card {
+    width: min(440px, 100%);
+    padding: 20px;
+    border-radius: var(--radius-lg);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-lg);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .modal-card h3 {
+    margin: 0;
+    font-size: 15px;
+    color: var(--ink);
+  }
+
+  .modal-desc {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.55;
+    color: var(--ink-secondary);
+  }
+
+  .modal-label {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  .modal-label input {
+    height: 34px;
+    padding: 0 10px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-surface);
+    color: var(--ink);
+    font-size: 13px;
+  }
+
+  .modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 4px;
   }
 </style>

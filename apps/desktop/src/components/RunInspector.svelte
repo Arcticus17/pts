@@ -9,11 +9,13 @@
     replaying,
     compiling,
     replayLogs,
+    workflowOutputs,
     copiedLogs,
     onRun,
     onAbort,
     onCopyLogs,
     onClearLogs,
+    onSelectNode,
     onCollapse,
   }: {
     skill: SkillPackage;
@@ -22,11 +24,13 @@
     replaying: boolean;
     compiling: boolean;
     replayLogs: ReplayEventPayload[];
+    workflowOutputs: Record<string, unknown> | null;
     copiedLogs: boolean;
     onRun: (dryRun: boolean) => void;
     onAbort: () => void;
     onCopyLogs: () => void;
     onClearLogs: () => void;
+    onSelectNode: (nodeId: string) => void;
     onCollapse: () => void;
   } = $props();
 
@@ -218,6 +222,12 @@
     {/if}
 
     <div class="console-stream mono" aria-live="polite">
+      {#if workflowOutputs && Object.keys(workflowOutputs).length > 0}
+        <div class="wf-out-card">
+          <div class="wf-out-head">工作流输出 (End Outputs)</div>
+          <pre class="wf-out-json">{JSON.stringify(workflowOutputs, null, 2)}</pre>
+        </div>
+      {/if}
       {#if replayLogs.length === 0}
         <div class="console-empty">
           {#if replaying}
@@ -229,8 +239,14 @@
       {:else}
         {#each replayLogs as row, i (i)}
           {@const isMiss =
-            row.tier === "Miss" || row.tier === "NeedsTier3" || row.tier === "已跳过"}
-          <div class="log-entry" class:miss={isMiss}>
+            row.tier === "Miss" || row.tier === "NeedsTier3" || row.tier === "已跳过" || row.tier === "Failed"}
+          <button
+            type="button"
+            class="log-entry log-btn"
+            class:miss={isMiss}
+            onclick={() => row.step_id && onSelectNode(row.step_id)}
+            title={row.step_id ? `点击查看节点 ${row.step_id} 属性与 I/O 快照` : ""}
+          >
             <div class="log-meta">
               <span class="log-step">{row.step_id || `#${row.step_index}`}</span>
               <span class="log-tier" class:miss={isMiss}>{row.tier}</span>
@@ -238,7 +254,7 @@
               <span class="log-ms">{row.latency_ms} ms</span>
             </div>
             <div class="log-detail">{row.detail}</div>
-          </div>
+          </button>
         {/each}
       {/if}
     </div>
@@ -611,6 +627,43 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
+    user-select: text;
+  }
+
+  .log-btn {
+    width: 100%;
+    text-align: left;
+    cursor: pointer;
+    font-family: inherit;
+  }
+
+  .log-btn:hover {
+    border-color: var(--accent);
+  }
+
+  .wf-out-card {
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--safe-soft);
+    border: 1px solid var(--safe-border);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .wf-out-head {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--safe-ink);
+  }
+
+  .wf-out-json {
+    margin: 0;
+    font-size: 11px;
+    line-height: 1.45;
+    color: var(--ink);
+    white-space: pre-wrap;
+    word-break: break-word;
     user-select: text;
   }
 

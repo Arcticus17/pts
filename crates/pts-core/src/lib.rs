@@ -5,6 +5,7 @@ pub mod markdown;
 pub mod matcher;
 pub mod prepass;
 pub mod skill;
+pub mod workflow;
 
 pub use bundle::{
     ArchiveEntry, RedactOptions, RedactedSkill, crc32_ieee, read_zip_store,
@@ -27,7 +28,15 @@ pub use prepass::{
 pub use skill::{
     AppMatch, LocatorBundle, MouseButton, PrivacyPolicy, RectPx, RelRect, SCHEMA_VERSION,
     SafetyLevel, SkillInput, SkillPackage, SkillStep, StepAction, UiaLocator, VisualLocator,
-    substitute_vars, utc_iso_now,
+    WORKFLOW_SCHEMA_VERSION, substitute_vars, utc_iso_now,
+};
+pub use workflow::{
+    CompareOp, ConditionBranch, ConditionClause, ConditionLogic, ExtractSource, HumanGateMode,
+    LlmResponseFormat, LoopMode, NodeErrorPolicy, NodeKind, NodePosition, StageGroup,
+    TransformMode, UiCheckKind, WorkflowEdge, WorkflowGraph, WorkflowNode, WorkflowOutput,
+    WorkflowVarDef, WorkflowVarType, kahn_sort_scope, lookup_var_path, resolve_template_expr,
+    steps_to_workflow_graph, validate_workflow_dag, value_to_display_string,
+    workflow_to_linear_steps,
 };
 
 #[cfg(test)]
@@ -418,7 +427,13 @@ mod tests {
         assert!(matches!(res.steps[0].action, StepAction::DoubleClick { .. }));
         assert!(matches!(res.steps[1].action, StepAction::Click { .. }));
         assert_eq!(res.steps[2].action, StepAction::TypeText { text: "62".into() });
-        assert_eq!(res.steps[3].action, StepAction::Hotkey { keys: vec!["Enter".into()] });
+        assert_eq!(
+            res.steps[3].action,
+            StepAction::Hotkey {
+                keys: vec!["Enter".into()],
+                allow_desktop: false,
+            }
+        );
         assert_eq!(
             res.steps[4].action,
             StepAction::TypeText {
@@ -509,7 +524,8 @@ mod tests {
         assert_eq!(
             res.steps[2].action,
             StepAction::Hotkey {
-                keys: vec!["Enter".into()]
+                keys: vec!["Enter".into()],
+                allow_desktop: false,
             }
         );
     }
@@ -592,6 +608,7 @@ mod tests {
                 example: Some("bob@corp.cn".into()),
                 default_value: None,
             }],
+            outputs: Vec::new(),
             steps: vec![SkillStep {
                 id: "step-01".into(),
                 intent: "输入内部密码".into(),
@@ -602,6 +619,7 @@ mod tests {
                 locator: None,
                 safety: SafetyLevel::Safe,
             }],
+            workflow: None,
             privacy: PrivacyPolicy {
                 redact_on_share: vec!["step-01.typed_value".into()],
             },
@@ -640,5 +658,90 @@ mod tests {
             "把这份周报发给产品群"
         );
         assert_eq!(substitute_vars("{{unbound_key}}", &vars), "{{unbound_key}}");
+    }
+
+    #[test]
+    fn workflow_v1_migrates_to_v2_dag_and_validates_cycles() {
+        use std::collections::HashMap;
+
+        use crate::skill::{PrivacyPolicy, SkillStep, WORKFLOW_SCHEMA_VERSION};
+        use crate::workflow::{
+            NodeKind, WorkflowEdge, resolve_template_expr, validate_workflow_dag,
+            workflow_to_linear_steps,
+        };
+
+        let mut pkg = SkillPackage {
+            schema_version: SCHEMA_VERSION,
+            id: "legacy-skill".into(),
+            name: "旧版线性技能".into(),
+            description: "测试向后兼容升级".into(),
+            inputs: vec![SkillInput {
+                key: "query".into(),
+                label: "关键词".into(),
+                input_type: "string".into(),
+                example: Some("PTS".into()),
+                default_value: None,
+            }],
+            outputs: Vec::new(),
+            steps: vec![
+                SkillStep {
+                    id: "step-01".into(),
+                    intent: "点击搜索框".into(),
+                    spoken_note: None,
+                    action: StepAction::Click {
+                        button: MouseButton::Left,
+                    },
+                    locator: None,
+                    safety: SafetyLevel::Safe,
+                },
+                SkillStep {
+                    id: "step-02".into(),
+                    intent: "输入关键词".into(),
+                    spoken_note: None,
+                    action: StepAction::TypeText {
+                        text: "{{query}}".into(),
+                    },
+                    locator: None,
+                    safety: SafetyLevel::Safe,
+                },
+            ],
+            workflow: None,
+            privacy: PrivacyPolicy::default(),
+        };
+
+        let wf = pkg.ensure_workflow().clone();
+        assert_eq!(pkg.schema_version, WORKFLOW_SCHEMA_VERSION);
+        assert_eq!(wf.nodes.len(), 4); // start, step-01, step-02, end
+        assert_eq!(wf.edges.len(), 3);
+        let order = validate_workflow_dag(&wf).expect("migrated workflow must be valid DAG");
+        assert_eq!(order, vec!["start", "step-01", "step-02", "end"]);
+
+        let linear = workflow_to_linear_steps(&wf);
+        assert_eq!(linear.len(), 2);
+        assert_eq!(linear[0].id, "step-01");
+        assert!(matches!(wf.nodes[0].kind, NodeKind::Start { .. }));
+
+        // Injecting a cycle must fail validation.
+        let mut cyclic = wf.clone();
+        cyclic.edges.push(WorkflowEdge {
+            id: "bad-back-edge".into(),
+            source: "step-02".into(),
+            source_handle: "out".into(),
+            target: "step-01".into(),
+            target_handle: "in".into(),
+        });
+        assert!(validate_workflow_dag(&cyclic).is_err());
+
+        // Dotted variable lookup in templates.
+        let mut ctx = HashMap::new();
+        ctx.insert(
+            "extract_1".into(),
+            serde_json::json!({ "text": "已完成 12 条" }),
+        );
+        ctx.insert("query".into(), serde_json::json!("日报"));
+        assert_eq!(
+            resolve_template_expr("{{query}}: {{extract_1.text}}", &ctx),
+            "日报: 已完成 12 条"
+        );
     }
 }

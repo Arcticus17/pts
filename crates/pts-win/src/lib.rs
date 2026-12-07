@@ -29,10 +29,12 @@ pub use ocr::{
 };
 pub use package::{ExportReport, ImportReport, export_skill_bundle, import_skill_bundle};
 pub use replay::{
-    LocateOutcome, LocateTier, effective_step_app, execute_click, execute_double_click,
-    execute_hotkey, execute_type_text, is_terminal_process, locate_step, locate_step_with_wait,
-    should_wait_for_launched_app, step_triggers_uac, summon_windows_search, terminal_paste_chord,
-    wait_for_app_window_after_desktop_launch, wait_for_launched_app_window,
+    LocateOutcome, LocateTier, check_ui_condition, effective_step_app, execute_click,
+    execute_double_click, execute_hotkey, execute_type_text, is_terminal_process, locate_step,
+    locate_step_with_wait, paste_text_via_clipboard_ctrl_v, read_clipboard_text,
+    read_ocr_locator_text, read_uia_locator_text, should_wait_for_launched_app, step_triggers_uac,
+    summon_windows_search, terminal_paste_chord, wait_for_app_window_after_desktop_launch,
+    wait_for_launched_app_window,
 };
 pub use uia::{
     UiaFindResult, UiaInspectResult, UiaWorker, control_type_name, diagnose_uia_at,
@@ -218,6 +220,7 @@ mod tests {
             name: "分享技能".into(),
             description: r"位于 C:\Users\DemoUser\Work 的测试".into(),
             inputs: vec![],
+            outputs: vec![],
             steps: vec![
                 SkillStep {
                     id: "step-01".into(),
@@ -258,6 +261,7 @@ mod tests {
                     safety: SafetyLevel::Safe,
                 },
             ],
+            workflow: None,
             privacy: PrivacyPolicy::default(),
         };
         std::fs::write(
@@ -558,5 +562,202 @@ mod tests {
         assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
         assert!(xml.contains(r"<Command>D:\PTS &amp; Tools\pts-desktop.exe</Command>"));
         assert!(xml.contains("<Arguments>--from-scheduled-task</Arguments>"));
+    }
+
+    #[test]
+    fn bundle_export_and_import_recursively_packs_and_remaps_subskills() {
+        use crate::{export_skill_bundle, import_skill_bundle};
+        use pts_core::{
+            NodeErrorPolicy, NodeKind, NodePosition, PrivacyPolicy, RedactOptions, SkillPackage,
+            TransformMode, WORKFLOW_SCHEMA_VERSION, WorkflowEdge, WorkflowGraph, WorkflowNode,
+        };
+        use std::collections::HashMap;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let src_root = std::env::temp_dir().join(format!("pts-bundle-src-{stamp}"));
+        let dst_root = std::env::temp_dir().join(format!("pts-bundle-dst-{stamp}"));
+        let child_dir = src_root.join("child-sub-1");
+        let parent_dir = src_root.join("parent-flow-1");
+        std::fs::create_dir_all(child_dir.join("assets")).unwrap();
+        std::fs::create_dir_all(parent_dir.join("assets")).unwrap();
+
+        let child_pkg = SkillPackage {
+            schema_version: WORKFLOW_SCHEMA_VERSION,
+            id: "child-sub-1".into(),
+            name: "子流程".into(),
+            description: "子流程描述".into(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            steps: Vec::new(),
+            workflow: Some(WorkflowGraph {
+                nodes: vec![
+                    WorkflowNode {
+                        id: "start".into(),
+                        label: "开始".into(),
+                        position: NodePosition::default(),
+                        group_id: None,
+                        parent_loop_id: None,
+                        compiled: true,
+                        error_policy: NodeErrorPolicy::default(),
+                        kind: NodeKind::Start { inputs: Vec::new() },
+                    },
+                    WorkflowNode {
+                        id: "tx".into(),
+                        label: "变换".into(),
+                        position: NodePosition::default(),
+                        group_id: None,
+                        parent_loop_id: None,
+                        compiled: true,
+                        error_policy: NodeErrorPolicy::default(),
+                        kind: NodeKind::Transform {
+                            mode: TransformMode::Template,
+                            expr: "hi".into(),
+                            pattern: None,
+                            save_as: "res".into(),
+                        },
+                    },
+                    WorkflowNode {
+                        id: "end".into(),
+                        label: "结束".into(),
+                        position: NodePosition::default(),
+                        group_id: None,
+                        parent_loop_id: None,
+                        compiled: true,
+                        error_policy: NodeErrorPolicy::default(),
+                        kind: NodeKind::End { outputs: Vec::new() },
+                    },
+                ],
+                edges: vec![
+                    WorkflowEdge {
+                        id: "c1".into(),
+                        source: "start".into(),
+                        source_handle: "out".into(),
+                        target: "tx".into(),
+                        target_handle: "in".into(),
+                    },
+                    WorkflowEdge {
+                        id: "c2".into(),
+                        source: "tx".into(),
+                        source_handle: "out".into(),
+                        target: "end".into(),
+                        target_handle: "in".into(),
+                    },
+                ],
+                groups: Vec::new(),
+            }),
+            privacy: PrivacyPolicy::default(),
+        };
+        std::fs::write(
+            child_dir.join("skill.json"),
+            serde_json::to_string_pretty(&child_pkg).unwrap(),
+        )
+        .unwrap();
+
+        let parent_pkg = SkillPackage {
+            schema_version: WORKFLOW_SCHEMA_VERSION,
+            id: "parent-flow-1".into(),
+            name: "主流程".into(),
+            description: "主流程调用子流程".into(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            steps: Vec::new(),
+            workflow: Some(WorkflowGraph {
+                nodes: vec![
+                    WorkflowNode {
+                        id: "start".into(),
+                        label: "开始".into(),
+                        position: NodePosition::default(),
+                        group_id: None,
+                        parent_loop_id: None,
+                        compiled: true,
+                        error_policy: NodeErrorPolicy::default(),
+                        kind: NodeKind::Start { inputs: Vec::new() },
+                    },
+                    WorkflowNode {
+                        id: "sub1".into(),
+                        label: "调用子技能".into(),
+                        position: NodePosition::default(),
+                        group_id: None,
+                        parent_loop_id: None,
+                        compiled: true,
+                        error_policy: NodeErrorPolicy::default(),
+                        kind: NodeKind::SubSkill {
+                            skill_id: "child-sub-1".into(),
+                            input_bindings: HashMap::new(),
+                            output_prefix: "sub".into(),
+                        },
+                    },
+                    WorkflowNode {
+                        id: "end".into(),
+                        label: "结束".into(),
+                        position: NodePosition::default(),
+                        group_id: None,
+                        parent_loop_id: None,
+                        compiled: true,
+                        error_policy: NodeErrorPolicy::default(),
+                        kind: NodeKind::End { outputs: Vec::new() },
+                    },
+                ],
+                edges: vec![
+                    WorkflowEdge {
+                        id: "p1".into(),
+                        source: "start".into(),
+                        source_handle: "out".into(),
+                        target: "sub1".into(),
+                        target_handle: "in".into(),
+                    },
+                    WorkflowEdge {
+                        id: "p2".into(),
+                        source: "sub1".into(),
+                        source_handle: "out".into(),
+                        target: "end".into(),
+                        target_handle: "in".into(),
+                    },
+                ],
+                groups: Vec::new(),
+            }),
+            privacy: PrivacyPolicy::default(),
+        };
+        std::fs::write(
+            parent_dir.join("skill.json"),
+            serde_json::to_string_pretty(&parent_pkg).unwrap(),
+        )
+        .unwrap();
+
+        let archive = src_root.join("parent-flow-1.skill");
+        let exp = export_skill_bundle(&parent_dir, &archive, RedactOptions::default()).unwrap();
+        assert_eq!(exp.subskills_bundled, 1);
+
+        let imp1 = import_skill_bundle(&archive, &dst_root).unwrap();
+        assert_eq!(imp1.subskills_imported, 1);
+        assert!(dst_root.join("child-sub-1").join("skill.json").is_file());
+
+        // Second import into same root deduplicates child ID and remaps parent reference cleanly.
+        let imp2 = import_skill_bundle(&archive, &dst_root).unwrap();
+        assert_eq!(imp2.subskills_imported, 1);
+        let imp2_pkg: SkillPackage = serde_json::from_str(
+            &std::fs::read_to_string(std::path::Path::new(&imp2.skill_dir).join("skill.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        let ref_id = imp2_pkg
+            .workflow
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find_map(|n| match n.kind {
+                NodeKind::SubSkill { skill_id, .. } => Some(skill_id),
+                _ => None,
+            })
+            .unwrap();
+        assert_ne!(ref_id, "child-sub-1");
+        assert!(dst_root.join(&ref_id).join("skill.json").is_file());
+
+        let _ = std::fs::remove_dir_all(&src_root);
+        let _ = std::fs::remove_dir_all(&dst_root);
     }
 }

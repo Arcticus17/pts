@@ -36,5 +36,5 @@
   - **Left Rail (`248px`)**: Brand & theme control, Capture pod (Record + Voice-while-doing), Skill search & list, Footer dock (Quick Launcher, Storage Dir, Settings & MCP).
   - **Center Canvas (`1fr`)**: Sticky skill command bar, step filter pills, timeline step editor with inline `TypeText` synchronization & keyframe lightbox preview.
   - **Right Inspector (`316px`, collapsible)**: Dedicated Parameters (`skill.inputs` + `Tier 3` self-heal toggle) & Live Execution Console (wrapping, selectable, 1-click copy logs).
-- **Dynamic Island HUD (`380×58` frameless)**: Matte obsidian pill (`#0d1017`), live state dot, timer, 4-bar voice waveform, skip/stop controls.
+- **Dynamic Island HUD (`420×76` frameless shadow-safe stage, `396×52` pill)**: Matte obsidian glass pill (`#0d1017` -> `#151a25`) with subtle state ambient glow, drag grip, live radar beacon, tabular timer, step-capture flash badge, 5-bar voice equalizer, replay progress hairline, and skip/stop controls.
 - **Quick Launcher (`640×470` frameless)**: Theme-synced Spotlight palette with instant keyboard navigation (`↑↓`, `Enter`, `Ctrl+Enter`, `Esc`) and inline variable runner.

@@ -14,6 +14,7 @@ pub use server::McpServer;
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
@@ -58,6 +59,7 @@ mod tests {
                     elapsed_ms: 1,
                     summary: "blocked by red-light checkpoint".into(),
                     steps: Vec::new(),
+                    outputs: HashMap::new(),
                     pending_confirmations: reg
                         .checkpoints
                         .iter()
@@ -87,6 +89,11 @@ mod tests {
                     latency_ms: 12,
                     detail: "ok".into(),
                 }],
+                outputs: serde_json::from_str(&format!(
+                    r#"{{"echo":"{}"}}"#,
+                    req.vars.get("summary_text").map(String::as_str).unwrap_or("")
+                ))
+                .unwrap_or_default(),
                 pending_confirmations: Vec::new(),
             })
         }
@@ -118,6 +125,7 @@ mod tests {
                 example: Some("本周完成 M3 里程碑".into()),
                 default_value: Some("本周进展顺利".into()),
             }],
+            outputs: Vec::new(),
             steps: vec![
                 SkillStep {
                     id: "step-01".into(),
@@ -142,6 +150,7 @@ mod tests {
                     },
                 },
             ],
+            workflow: None,
             privacy: PrivacyPolicy::default(),
         };
         fs::write(
@@ -282,6 +291,150 @@ mod tests {
         assert_eq!(calls[1].1.vars.get("summary_text").map(String::as_str), Some("Hello M3"));
         assert!(calls[1].1.approve_confirmations);
 
+        let ok_payload: Value =
+            serde_json::from_str(ok_val["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(ok_payload["outputs"]["echo"], "Hello M3");
+
+        // 7. Verify v2 Workflow headless execution returns structured End outputs
+        let v2_skill_dir = root.join("v2-transform-wf");
+        fs::create_dir_all(&v2_skill_dir).unwrap();
+        let v2_pkg = SkillPackage {
+            schema_version: 2,
+            id: "v2-transform-wf".into(),
+            name: "V2 结构化输出测试".into(),
+            description: "测试 End outputs 透传".into(),
+            inputs: vec![SkillInput {
+                key: "topic".into(),
+                label: "主题".into(),
+                input_type: "string".into(),
+                example: Some("PTS".into()),
+                default_value: None,
+            }],
+            outputs: vec![pts_core::WorkflowOutput {
+                key: "formatted".into(),
+                label: "结果".into(),
+                value_expr: "{{greeting}}".into(),
+            }],
+            steps: Vec::new(),
+            workflow: Some(pts_core::WorkflowGraph {
+                nodes: vec![
+                    pts_core::WorkflowNode {
+                        id: "start".into(),
+                        label: "开始".into(),
+                        position: pts_core::NodePosition::default(),
+                        group_id: None,
+                        parent_loop_id: None,
+                        compiled: true,
+                        error_policy: pts_core::NodeErrorPolicy::default(),
+                        kind: pts_core::NodeKind::Start {
+                            inputs: vec![pts_core::WorkflowVarDef {
+                                key: "topic".into(),
+                                label: "主题".into(),
+                                var_type: pts_core::WorkflowVarType::String,
+                                example: Some("PTS".into()),
+                                default_value: None,
+                                required: true,
+                            }],
+                        },
+                    },
+                    pts_core::WorkflowNode {
+                        id: "tx1".into(),
+                        label: "格式化".into(),
+                        position: pts_core::NodePosition::default(),
+                        group_id: None,
+                        parent_loop_id: None,
+                        compiled: true,
+                        error_policy: pts_core::NodeErrorPolicy::default(),
+                        kind: pts_core::NodeKind::Transform {
+                            mode: pts_core::TransformMode::Template,
+                            expr: "Workflow-{{topic}}".into(),
+                            pattern: None,
+                            save_as: "greeting".into(),
+                        },
+                    },
+                    pts_core::WorkflowNode {
+                        id: "end".into(),
+                        label: "结束".into(),
+                        position: pts_core::NodePosition::default(),
+                        group_id: None,
+                        parent_loop_id: None,
+                        compiled: true,
+                        error_policy: pts_core::NodeErrorPolicy::default(),
+                        kind: pts_core::NodeKind::End {
+                            outputs: vec![pts_core::WorkflowOutput {
+                                key: "formatted".into(),
+                                label: "结果".into(),
+                                value_expr: "{{greeting}}".into(),
+                            }],
+                        },
+                    },
+                ],
+                edges: vec![
+                    pts_core::WorkflowEdge {
+                        id: "e1".into(),
+                        source: "start".into(),
+                        source_handle: "out".into(),
+                        target: "tx1".into(),
+                        target_handle: "in".into(),
+                    },
+                    pts_core::WorkflowEdge {
+                        id: "e2".into(),
+                        source: "tx1".into(),
+                        source_handle: "out".into(),
+                        target: "end".into(),
+                        target_handle: "in".into(),
+                    },
+                ],
+                groups: Vec::new(),
+            }),
+            privacy: PrivacyPolicy::default(),
+        };
+        let mut opts = pts_workflow::WorkflowRunOptions {
+            skill_dir: v2_skill_dir.clone(),
+            dry_run: true,
+            heal: false,
+            start_node_id: None,
+            single_node_only: false,
+            user_vars: HashMap::from([("topic".into(), Value::String("Phase3".into()))]),
+        };
+        opts.user_vars
+            .insert("topic".into(), Value::String("Phase3".into()));
+        let abort = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let host = NoopMcpHost;
+        let rep = pts_workflow::execute_workflow_headless(&v2_pkg, &opts, &abort, &host);
+        assert_eq!(rep.status, "finished");
+        assert_eq!(
+            rep.outputs.get("formatted"),
+            Some(&Value::String("Workflow-Phase3".into()))
+        );
+
         let _ = fs::remove_dir_all(&root);
+    }
+
+    struct NoopMcpHost;
+    impl pts_workflow::WorkflowHost for NoopMcpHost {
+        fn emit_event(&self, _event: pts_workflow::WorkflowRunEvent) {}
+        fn wait_confirmation(
+            &self,
+            _node_id: &str,
+            _step_index: usize,
+            _total_steps: usize,
+            _intent: &str,
+            _reason: &str,
+            _abort_flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ) -> bool {
+            true
+        }
+        fn wait_teach_once(
+            &self,
+            _node_id: &str,
+            _step_index: usize,
+            _total_steps: usize,
+            _step: &pts_core::SkillStep,
+            _is_double: bool,
+            _abort_flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ) -> Option<pts_workflow::WorkflowTeachOutcome> {
+            None
+        }
     }
 }

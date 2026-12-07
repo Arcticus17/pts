@@ -1,0 +1,13 @@
+[package]
+name = "pts-workflow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pts-compiler = { path = "../pts-compiler" }
+pts-core = { path = "../pts-core" }
+pts-win = { path = "../pts-win" }
+regex = "1"
+serde.workspace = true
+serde_json.workspace = true

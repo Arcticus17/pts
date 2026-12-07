@@ -3,8 +3,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-/// Current `skill.json` schema version.
+/// Legacy linear `skill.json` schema version.
 pub const SCHEMA_VERSION: u32 = 1;
+/// Workflow DAG `skill.json` schema version.
+pub const WORKFLOW_SCHEMA_VERSION: u32 = 2;
 
 /// Screen-space rectangle in physical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,6 +136,10 @@ pub enum MouseButton {
     Middle,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Action performed in a skill step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -141,7 +147,11 @@ pub enum StepAction {
     Click { button: MouseButton },
     DoubleClick { button: MouseButton },
     TypeText { text: String },
-    Hotkey { keys: Vec<String> },
+    Hotkey {
+        keys: Vec<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        allow_desktop: bool,
+    },
     Scroll { delta_y: i32 },
     ExtractValue { target: String, save_as: String },
     Wait { ms: u64 },
@@ -195,7 +205,12 @@ pub struct PrivacyPolicy {
     pub redact_on_share: Vec<String>,
 }
 
-/// Top-level `skill.json` package manifest.
+use crate::workflow::{
+    NodeKind, WorkflowGraph, WorkflowOutput, WorkflowVarDef, steps_to_workflow_graph,
+    workflow_to_linear_steps,
+};
+
+/// Top-level `skill.json` package manifest (supports v1 linear steps and v2 Workflow DAG).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SkillPackage {
     pub schema_version: u32,
@@ -204,9 +219,80 @@ pub struct SkillPackage {
     pub description: String,
     #[serde(default)]
     pub inputs: Vec<SkillInput>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<WorkflowOutput>,
+    #[serde(default)]
     pub steps: Vec<SkillStep>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<WorkflowGraph>,
     #[serde(default)]
     pub privacy: PrivacyPolicy,
+}
+
+impl SkillPackage {
+    /// Ensures `self.workflow` is populated (migrating v1 linear `steps` into a `WorkflowGraph`
+    /// if missing) and updates `schema_version` to `WORKFLOW_SCHEMA_VERSION`.
+    pub fn ensure_workflow(&mut self) -> &mut WorkflowGraph {
+        if self.workflow.is_none() {
+            let graph = steps_to_workflow_graph(&self.inputs, &self.outputs, &self.steps);
+            self.workflow = Some(graph);
+        }
+        if self.schema_version < WORKFLOW_SCHEMA_VERSION {
+            self.schema_version = WORKFLOW_SCHEMA_VERSION;
+        }
+        self.workflow.as_mut().expect("workflow populated")
+    }
+
+    /// Returns the effective `WorkflowGraph` without mutating `self`.
+    pub fn effective_workflow(&self) -> WorkflowGraph {
+        self.workflow
+            .clone()
+            .unwrap_or_else(|| steps_to_workflow_graph(&self.inputs, &self.outputs, &self.steps))
+    }
+
+    /// Synchronizes top-level `inputs`, `outputs`, and linear `steps` from `self.workflow`
+    /// so `SkillSummary`, `SKILL.md`, and linear view stay consistent with the DAG.
+    pub fn sync_from_workflow(&mut self) {
+        let Some(graph) = &self.workflow else {
+            return;
+        };
+        if let Some(start) = graph
+            .nodes
+            .iter()
+            .find(|n| matches!(n.kind, NodeKind::Start { .. }))
+        {
+            if let NodeKind::Start { inputs } = &start.kind {
+                self.inputs = inputs.iter().map(SkillInput::from).collect();
+            }
+        }
+        if let Some(end) = graph
+            .nodes
+            .iter()
+            .find(|n| matches!(n.kind, NodeKind::End { .. }))
+        {
+            if let NodeKind::End { outputs } = &end.kind {
+                self.outputs = outputs.clone();
+            }
+        }
+        self.steps = workflow_to_linear_steps(graph);
+        if self.schema_version < WORKFLOW_SCHEMA_VERSION {
+            self.schema_version = WORKFLOW_SCHEMA_VERSION;
+        }
+    }
+
+    /// Synchronizes `Start` / `End` nodes inside `self.workflow` from top-level `inputs`/`outputs`.
+    pub fn sync_workflow_io_from_top(&mut self) {
+        let inputs_defs: Vec<WorkflowVarDef> = self.inputs.iter().map(WorkflowVarDef::from).collect();
+        let outputs_defs = self.outputs.clone();
+        let wf = self.ensure_workflow();
+        for node in &mut wf.nodes {
+            match &mut node.kind {
+                NodeKind::Start { inputs } => *inputs = inputs_defs.clone(),
+                NodeKind::End { outputs } => *outputs = outputs_defs.clone(),
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Substitutes `{{key}}` placeholders in `text` using `vars`.

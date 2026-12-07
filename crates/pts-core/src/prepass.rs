@@ -90,7 +90,9 @@ impl PrepassResult {
                 self.steps.len()
             ),
             inputs: Vec::new(),
+            outputs: Vec::new(),
             steps,
+            workflow: None,
             privacy: PrivacyPolicy { redact_on_share },
         }
     }
@@ -133,6 +135,18 @@ pub fn attach_speech_to_skill(
             }
             _ => {
                 *slot = Some(trimmed.to_string());
+            }
+        }
+    }
+
+    if let Some(wf) = &mut pkg.workflow {
+        for step in &pkg.steps {
+            for node in &mut wf.nodes {
+                if let crate::workflow::NodeKind::UiAction { step: wf_step } = &mut node.kind {
+                    if wf_step.id == step.id {
+                        wf_step.spoken_note = step.spoken_note.clone();
+                    }
+                }
             }
         }
     }
@@ -280,7 +294,7 @@ pub fn run_prepass(events: &[RawEvent], config: &PrepassConfig) -> PrepassResult
                     }
                     let is_ime_noise = match &prev.action {
                         StepAction::TypeText { .. } => true,
-                        StepAction::Hotkey { keys }
+                        StepAction::Hotkey { keys, .. }
                             if keys.len() == 1
                                 && matches!(keys[0].as_str(), "Enter" | "Backspace" | "Space") =>
                         {
@@ -473,6 +487,7 @@ pub fn run_prepass(events: &[RawEvent], config: &PrepassConfig) -> PrepassResult
                         intent: format!("在 {} 中按 Backspace", key.app_process),
                         action: StepAction::Hotkey {
                             keys: vec!["Backspace".into()],
+                            allow_desktop: false,
                         },
                         locator: None,
                         safety: SafetyLevel::Safe,
@@ -495,7 +510,10 @@ pub fn run_prepass(events: &[RawEvent], config: &PrepassConfig) -> PrepassResult
                             app: key.app_process.clone(),
                             window_title: key.window_title.clone(),
                             intent: format!("在 {} 中按快捷键 `{combo}`", key.app_process),
-                            action: StepAction::Hotkey { keys },
+                            action: StepAction::Hotkey {
+                                keys,
+                                allow_desktop: false,
+                            },
                             locator: None,
                             safety: SafetyLevel::Safe,
                             evidence_id: None,
@@ -596,7 +614,7 @@ pub fn render_interleaved_timeline(steps: &[CleanedStep], speech: &[SpeechSegmen
                     StepAction::TypeText { text } => {
                         format!("TYPE   app={} text={:?}", step.app, text)
                     }
-                    StepAction::Hotkey { keys } => {
+                    StepAction::Hotkey { keys, .. } => {
                         format!("HOTKEY app={} keys={}", step.app, keys.join("+"))
                     }
                     StepAction::Scroll { delta_y } => {

@@ -1,8 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
 use pts_core::{
-    CleanedStep, PrepassResult, PrivacyPolicy, PtsError, SCHEMA_VERSION, SafetyLevel, SkillInput,
-    SkillPackage, SkillStep, SpeechSegment, StepAction, render_interleaved_timeline,
+    CleanedStep, NodeKind, PrepassResult, PrivacyPolicy, PtsError, SCHEMA_VERSION, SafetyLevel,
+    SkillInput, SkillPackage, SkillStep, SpeechSegment, StageGroup, StepAction,
+    WORKFLOW_SCHEMA_VERSION, WorkflowGraph, WorkflowNode, WorkflowVarDef,
+    render_interleaved_timeline,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,6 +29,16 @@ pub struct IrStep {
     pub safety: Option<SafetyLevel>,
 }
 
+/// Stage grouping suggestion produced by the workflow-aware LLM compiler.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IrStageGroup {
+    pub title: String,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub step_ids: Vec<String>,
+}
+
 /// Structured Skill IR emitted by the 1-shot LLM compiler.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompiledSkillIr {
@@ -35,6 +47,8 @@ pub struct CompiledSkillIr {
     #[serde(default)]
     pub inputs: Vec<SkillInput>,
     pub steps: Vec<IrStep>,
+    #[serde(default)]
+    pub groups: Vec<IrStageGroup>,
 }
 
 fn extract_placeholders(text: &str) -> Vec<String> {
@@ -176,7 +190,9 @@ pub fn bind_ir_to_skill(
         name: ir.name.trim().to_string(),
         description: ir.description.trim().to_string(),
         inputs: ir.inputs.clone(),
+        outputs: Vec::new(),
         steps: bound_steps,
+        workflow: None,
         privacy: PrivacyPolicy { redact_on_share },
     })
 }
@@ -232,7 +248,8 @@ STRICT RULES:
 3. For unchanged clicks, double-clicks, or hotkeys, keep `"action": null` (the runtime binds the exact recorded action). Only override `"action"` when parameterizing text (`{ "type": "type_text", "text": "{{query}}" }`), emitting a hotkey (`{ "type": "hotkey", "keys": ["Enter"] }` — `keys` MUST be a JSON array of strings), or inserting a wait (`{ "type": "wait", "ms": 500 }`).
 4. Parameterize concrete user-specific values (like search terms, commands, filenames, amounts) into `inputs` (`example` and `default_value` MUST be strings or null). Every `{{var}}` MUST be declared in `inputs` or an earlier `extract_value` step.
 5. For irreversible actions (发送/发布/提交/删除/支付/Send/Submit/Delete), set `"safety": { "level": "confirm_before", "reason": "..." }`.
-6. ALWAYS drop meaningless stray clicks on blank areas (such as `uia=(Pane "")` with no subsequent typing) or redundant accidental clicks, keeping only the clean repeatable workflow steps."#;
+6. ALWAYS drop meaningless stray clicks on blank areas (such as `uia=(Pane "")` with no subsequent typing) or redundant accidental clicks, keeping only the clean repeatable workflow steps.
+7. Optionally include `"groups": [{ "title": "简短阶段名", "color": "indigo", "step_ids": ["ev_01", "ev_text_02"] }]` (referencing exact `source_event_id`s) to logically group longer workflows into collapsible stages."#;
 
 fn split_hotkey_string(raw: &str) -> Vec<Value> {
     let trimmed = raw.trim();
@@ -398,14 +415,14 @@ fn parse_compiled_ir(clean_json: &str) -> Result<CompiledSkillIr, String> {
 }
 
 /// Runs the Stage 2 1-shot LLM compiler + Stage 3 deterministic binder (max 1 auto-repair retry).
-pub fn compile_with_llm(
+fn compile_ir_and_bind(
     transport: &dyn HttpTransport,
     cfg: &LlmConfig,
     skill_id: &str,
     prepass: &PrepassResult,
     speech: &[SpeechSegment],
     created_at_iso: &str,
-) -> Result<SkillPackage, PtsError> {
+) -> Result<(SkillPackage, CompiledSkillIr), PtsError> {
     let timeline = render_interleaved_timeline(&prepass.steps, speech);
     if timeline.trim().is_empty() {
         return Err(PtsError::InvalidArgument(
@@ -437,11 +454,13 @@ pub fn compile_with_llm(
 
         let parsed: Result<CompiledSkillIr, String> = parse_compiled_ir(clean_json);
         let bound = parsed.and_then(|ir| {
-            bind_ir_to_skill(skill_id, &ir, prepass, created_at_iso).map_err(|e| e.to_string())
+            bind_ir_to_skill(skill_id, &ir, prepass, created_at_iso)
+                .map(|pkg| (pkg, ir))
+                .map_err(|e| e.to_string())
         });
 
         match bound {
-            Ok(pkg) => return Ok(pkg),
+            Ok(tuple) => return Ok(tuple),
             Err(err_msg) if attempt == 0 => {
                 messages.push(json!({ "role": "assistant", "content": content }));
                 messages.push(json!({
@@ -460,4 +479,274 @@ pub fn compile_with_llm(
     }
 
     unreachable!()
+}
+
+/// Runs the Stage 2 1-shot LLM compiler + Stage 3 deterministic binder (max 1 auto-repair retry).
+pub fn compile_with_llm(
+    transport: &dyn HttpTransport,
+    cfg: &LlmConfig,
+    skill_id: &str,
+    prepass: &PrepassResult,
+    speech: &[SpeechSegment],
+    created_at_iso: &str,
+) -> Result<SkillPackage, PtsError> {
+    let (pkg, _) = compile_ir_and_bind(transport, cfg, skill_id, prepass, speech, created_at_iso)?;
+    Ok(pkg)
+}
+
+fn has_manual_orchestration(wf: &WorkflowGraph) -> bool {
+    if !wf.groups.is_empty() {
+        return true;
+    }
+    if wf.edges.iter().any(|e| e.source_handle != "out") {
+        return true;
+    }
+    for node in &wf.nodes {
+        match &node.kind {
+            NodeKind::Start { .. } => {}
+            NodeKind::End { outputs } => {
+                if !outputs.is_empty() {
+                    return true;
+                }
+            }
+            NodeKind::UiAction { .. } => {
+                if node.parent_loop_id.is_some() {
+                    return true;
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
+fn prepass_from_nodes(nodes: &[&WorkflowNode]) -> PrepassResult {
+    let mut steps = Vec::with_capacity(nodes.len());
+    for (idx, node) in nodes.iter().enumerate() {
+        let NodeKind::UiAction { step } = &node.kind else {
+            continue;
+        };
+        let app = step
+            .locator
+            .as_ref()
+            .map(|l| l.app.process.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "window".into());
+        steps.push(CleanedStep {
+            id: node.id.clone(),
+            t_ms: (idx as u64 + 1) * 1000,
+            app,
+            window_title: step
+                .locator
+                .as_ref()
+                .and_then(|l| l.app.title_pattern.clone()),
+            intent: if node.label.trim().is_empty() {
+                step.intent.clone()
+            } else {
+                node.label.clone()
+            },
+            action: step.action.clone(),
+            locator: step.locator.clone(),
+            safety: step.safety.clone(),
+            evidence_id: Some(node.id.clone()),
+            redacted_password: false,
+        });
+    }
+    PrepassResult {
+        steps,
+        dropped_noop_clicks: 0,
+        merged_double_clicks: 0,
+        merged_keystrokes: 0,
+        redacted_passwords: 0,
+    }
+}
+
+fn apply_ir_groups_to_workflow(
+    wf: &mut WorkflowGraph,
+    ir: &CompiledSkillIr,
+    prepass: &PrepassResult,
+) {
+    if ir.groups.is_empty() {
+        return;
+    }
+    // Map source_event_id and prepass step id -> compiled step_id ("step-01", ...)
+    let mut ev_to_step_id: HashMap<String, String> = HashMap::new();
+    for (idx, ir_step) in ir.steps.iter().enumerate() {
+        let compiled_id = format!("step-{:02}", idx + 1);
+        ev_to_step_id.insert(compiled_id.clone(), compiled_id.clone());
+        if let Some(eid) = ir_step.source_event_id.as_deref() {
+            ev_to_step_id.insert(eid.to_string(), compiled_id.clone());
+        }
+    }
+    for (idx, cs) in prepass.steps.iter().enumerate() {
+        let fallback_id = format!("step-{:02}", idx + 1);
+        ev_to_step_id.entry(cs.id.clone()).or_insert(fallback_id);
+    }
+
+    let mut groups = Vec::new();
+    for (g_idx, grp) in ir.groups.iter().enumerate() {
+        let gid = format!("grp-{}", g_idx + 1);
+        let mut matched_any = false;
+        for raw_ref in &grp.step_ids {
+            let target_id = ev_to_step_id
+                .get(raw_ref)
+                .map(String::as_str)
+                .unwrap_or(raw_ref.as_str());
+            if let Some(node) = wf
+                .nodes
+                .iter_mut()
+                .find(|n| n.id == target_id && matches!(n.kind, NodeKind::UiAction { .. }))
+            {
+                if node.group_id.is_none() {
+                    node.group_id = Some(gid.clone());
+                    matched_any = true;
+                }
+            }
+        }
+        if matched_any {
+            groups.push(StageGroup {
+                id: gid,
+                title: if grp.title.trim().is_empty() {
+                    format!("阶段 {}", g_idx + 1)
+                } else {
+                    grp.title.trim().to_string()
+                },
+                color: grp.color.clone().unwrap_or_else(|| "indigo".into()),
+                collapsed: false,
+            });
+        }
+    }
+    if !groups.is_empty() {
+        wf.groups = groups;
+    }
+}
+
+/// Workflow-aware incremental AI compiler:
+/// - On fresh/linear recordings, compiles into a v2 Workflow DAG, marks nodes `compiled = true`,
+///   and applies optional `StageGroup` groupings suggested by the LLM.
+/// - On manually orchestrated workflows (custom Condition/Loop/LLM/HumanGate/SubSkill/Comment or
+///   StageGroups), preserves all manual nodes, edges, and groups intact and ONLY compiles
+///   remaining `compiled == false` UI nodes + appends newly discovered `Start.inputs`.
+pub fn compile_workflow_incremental(
+    transport: &dyn HttpTransport,
+    cfg: &LlmConfig,
+    skill_id: &str,
+    existing_pkg: Option<&SkillPackage>,
+    prepass: Option<&PrepassResult>,
+    speech: &[SpeechSegment],
+    created_at_iso: &str,
+) -> Result<SkillPackage, PtsError> {
+    if let Some(existing) = existing_pkg {
+        let mut base = existing.clone();
+        base.ensure_workflow();
+        if let Some(wf) = base.workflow.as_mut() {
+            if has_manual_orchestration(wf) {
+                let uncompiled: Vec<&WorkflowNode> = wf
+                    .nodes
+                    .iter()
+                    .filter(|n| !n.compiled && matches!(n.kind, NodeKind::UiAction { .. }))
+                    .collect();
+                if uncompiled.is_empty() {
+                    base.schema_version = WORKFLOW_SCHEMA_VERSION;
+                    base.sync_from_workflow();
+                    return Ok(base);
+                }
+
+                let uncompiled_prepass = prepass_from_nodes(&uncompiled);
+                let (compiled_sub, ir) = compile_ir_and_bind(
+                    transport,
+                    cfg,
+                    skill_id,
+                    &uncompiled_prepass,
+                    speech,
+                    created_at_iso,
+                )?;
+
+                // Map each compiled step back to its original uncompiled node ID.
+                let mut by_orig_id: HashMap<String, &SkillStep> = HashMap::new();
+                for (idx, ir_step) in ir.steps.iter().enumerate() {
+                    if let Some(step) = compiled_sub.steps.get(idx) {
+                        if let Some(eid) = ir_step.source_event_id.as_deref() {
+                            by_orig_id.insert(eid.to_string(), step);
+                        }
+                    }
+                }
+
+                for node in &mut wf.nodes {
+                    if !node.compiled {
+                        if let NodeKind::UiAction { step } = &mut node.kind {
+                            if let Some(compiled_step) = by_orig_id.get(&node.id) {
+                                node.label = compiled_step.intent.clone();
+                                step.intent = compiled_step.intent.clone();
+                                step.spoken_note = compiled_step.spoken_note.clone();
+                                step.action = compiled_step.action.clone();
+                                if let SafetyLevel::ConfirmBefore { .. } = &compiled_step.safety {
+                                    step.safety = compiled_step.safety.clone();
+                                }
+                            }
+                            node.compiled = true;
+                        }
+                    }
+                }
+
+                if let Some(start_node) = wf
+                    .nodes
+                    .iter_mut()
+                    .find(|n| matches!(n.kind, NodeKind::Start { .. }))
+                {
+                    if let NodeKind::Start { inputs } = &mut start_node.kind {
+                        for inp in &compiled_sub.inputs {
+                            if !inputs.iter().any(|existing_inp| existing_inp.key == inp.key) {
+                                inputs.push(WorkflowVarDef::from(inp));
+                            }
+                        }
+                    }
+                }
+
+                base.schema_version = WORKFLOW_SCHEMA_VERSION;
+                base.sync_from_workflow();
+                return Ok(base);
+            }
+        }
+    }
+
+    let synth_owned: Option<PrepassResult> = if prepass.is_none() {
+        existing_pkg.and_then(|p| {
+            let mut tmp = p.clone();
+            tmp.ensure_workflow();
+            tmp.workflow.map(|wf| {
+                let ui_nodes: Vec<&WorkflowNode> = wf
+                    .nodes
+                    .iter()
+                    .filter(|n| matches!(n.kind, NodeKind::UiAction { .. }))
+                    .collect();
+                prepass_from_nodes(&ui_nodes)
+            })
+        })
+    } else {
+        None
+    };
+
+    let effective_prepass = prepass
+        .or(synth_owned.as_ref())
+        .ok_or_else(|| PtsError::InvalidArgument("缺少可编译的录制事件流".into()))?;
+
+    let (mut pkg, ir) = compile_ir_and_bind(
+        transport,
+        cfg,
+        skill_id,
+        effective_prepass,
+        speech,
+        created_at_iso,
+    )?;
+    pkg.schema_version = WORKFLOW_SCHEMA_VERSION;
+    pkg.ensure_workflow();
+    if let Some(wf) = pkg.workflow.as_mut() {
+        for node in &mut wf.nodes {
+            node.compiled = true;
+        }
+        apply_ir_groups_to_workflow(wf, &ir, effective_prepass);
+    }
+    pkg.sync_from_workflow();
+    Ok(pkg)
 }

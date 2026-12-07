@@ -73,6 +73,16 @@ enum UiaCommand {
     FocusedInputValue {
         reply: Sender<Option<(String, bool)>>,
     },
+    FocusedEditValueExact {
+        reply: Sender<Option<String>>,
+    },
+    ReadTargetText {
+        hwnd: isize,
+        target: UiaLocator,
+        expected_rel: RelRect,
+        window_rect: RectPx,
+        reply: Sender<Result<Option<String>, PtsError>>,
+    },
     Shutdown,
 }
 
@@ -470,6 +480,108 @@ unsafe fn scan_condition(
     }))
 }
 
+unsafe fn extract_element_text(el: &IUIAutomationElement) -> Option<String> {
+    if let Ok(vp) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+        if let Ok(val) = vp.CurrentValue() {
+            let s = val.to_string();
+            if !s.trim().is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    if let Ok(tp) = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
+        if let Ok(range) = tp.DocumentRange() {
+            if let Ok(val) = range.GetText(4096) {
+                let s = val.to_string().trim().to_string();
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    el.CurrentName()
+        .ok()
+        .map(|b| b.to_string().trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+unsafe fn read_target_text_under_root(
+    automation: &IUIAutomation,
+    root: &IUIAutomationElement,
+    target: &UiaLocator,
+    expected_rel: &RelRect,
+    window_rect: &RectPx,
+) -> Result<Option<String>, PtsError> {
+    let cond = match control_type_id_from_name(&target.control_type) {
+        Some(ct_id) => {
+            let variant = VARIANT::from(ct_id);
+            automation
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, &variant)
+                .map_err(|e| PtsError::CaptureFailed(format!("CreatePropertyCondition failed: {e}")))?
+        }
+        None => automation
+            .CreateTrueCondition()
+            .map_err(|e| PtsError::CaptureFailed(format!("CreateTrueCondition failed: {e}")))?,
+    };
+    let array = root
+        .FindAll(TreeScope_Descendants, &cond)
+        .map_err(|e| PtsError::LocatorNotFound(format!("UIA FindAll failed: {e}")))?;
+    let total = array.Length().unwrap_or(0).min(MAX_INSPECTED_ELEMENTS);
+    let mut best: Option<(u32, IUIAutomationElement)> = None;
+    for idx in 0..total {
+        let Ok(el) = array.GetElement(idx) else {
+            continue;
+        };
+        let (locator, rect_opt) = read_element_locator(automation, &el, false, None);
+        let Some(rect) = rect_opt else {
+            continue;
+        };
+        let candidate = UiaCandidate { locator, rect };
+        let score = score_uia_candidate(target, expected_rel, window_rect, &candidate);
+        if best.as_ref().is_none_or(|(b_score, _)| score > *b_score) {
+            best = Some((score, el));
+        }
+    }
+    if let Some((score, el)) = best {
+        if score >= MIN_UIA_MATCH_SCORE {
+            return Ok(extract_element_text(&el));
+        }
+    }
+    Ok(None)
+}
+
+unsafe fn read_target_text_impl(
+    automation: &IUIAutomation,
+    hwnd_raw: isize,
+    target: &UiaLocator,
+    expected_rel: &RelRect,
+    window_rect: &RectPx,
+) -> Result<Option<String>, PtsError> {
+    let (effective_hwnd, _) = resolve_uia_root_hwnd(hwnd_raw);
+    let root = automation
+        .ElementFromHandle(HWND(effective_hwnd as *mut _))
+        .map_err(|e| PtsError::LocatorNotFound(format!("ElementFromHandle failed: {e}")))?;
+    if let Some(txt) =
+        read_target_text_under_root(automation, &root, target, expected_rel, window_rect)?
+    {
+        return Ok(Some(txt));
+    }
+    for child_hwnd in collect_hosted_child_hwnds(effective_hwnd) {
+        if let Ok(child_root) = automation.ElementFromHandle(HWND(child_hwnd as *mut _)) {
+            if let Ok(Some(txt)) = read_target_text_under_root(
+                automation,
+                &child_root,
+                target,
+                expected_rel,
+                window_rect,
+            ) {
+                return Ok(Some(txt));
+            }
+        }
+    }
+    Ok(None)
+}
+
 unsafe fn find_target_under_root(
     automation: &IUIAutomation,
     root: &IUIAutomationElement,
@@ -769,6 +881,42 @@ fn run_worker_loop(rx: Receiver<UiaCommand>, ready_tx: Sender<Result<(), PtsErro
                     });
                     let _ = reply.send(result);
                 }
+                UiaCommand::FocusedEditValueExact { reply } => {
+                    let result = automation.GetFocusedElement().ok().and_then(|el| {
+                        let is_pw = el
+                            .CurrentIsPassword()
+                            .ok()
+                            .is_some_and(|b| b.as_bool());
+                        if is_pw {
+                            return None;
+                        }
+                        let ct = el.CurrentControlType().map(|c| c.0).unwrap_or(0);
+                        if ct != UIA_EditControlTypeId.0 && ct != UIA_ComboBoxControlTypeId.0 {
+                            return None;
+                        }
+                        el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                            .ok()
+                            .and_then(|vp| vp.CurrentValue().ok())
+                            .map(|b| b.to_string())
+                    });
+                    let _ = reply.send(result);
+                }
+                UiaCommand::ReadTargetText {
+                    hwnd,
+                    target,
+                    expected_rel,
+                    window_rect,
+                    reply,
+                } => {
+                    let res = read_target_text_impl(
+                        &automation,
+                        hwnd,
+                        &target,
+                        &expected_rel,
+                        &window_rect,
+                    );
+                    let _ = reply.send(res);
+                }
                 UiaCommand::Shutdown => break,
             }
         }
@@ -881,6 +1029,43 @@ impl UiaWorker {
             return None;
         }
         reply_rx.recv().ok().flatten()
+    }
+
+    /// Reads the exact `ValuePattern` text (including empty string `""`) when a non-password
+    /// `Edit` or `ComboBox` control is focused, allowing exact change detection after typing.
+    pub fn focused_edit_value_exact(&self) -> Option<String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if self
+            .tx
+            .send(UiaCommand::FocusedEditValueExact { reply: reply_tx })
+            .is_err()
+        {
+            return None;
+        }
+        reply_rx.recv().ok().flatten()
+    }
+
+    /// Reads visible text or input value from the best matching UIA element under `hwnd`.
+    pub fn read_target_text(
+        &self,
+        hwnd: isize,
+        target: &UiaLocator,
+        expected_rel: &RelRect,
+        window_rect: &RectPx,
+    ) -> Result<Option<String>, PtsError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(UiaCommand::ReadTargetText {
+                hwnd,
+                target: target.clone(),
+                expected_rel: *expected_rel,
+                window_rect: *window_rect,
+                reply: reply_tx,
+            })
+            .map_err(|_| PtsError::CaptureFailed("UIA worker channel closed".into()))?;
+        reply_rx
+            .recv()
+            .map_err(|_| PtsError::CaptureFailed("UIA worker failed to reply".into()))?
     }
 }
 

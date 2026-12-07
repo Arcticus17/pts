@@ -160,7 +160,9 @@ impl ProbeSession {
             name: name.to_string(),
             description: format!("由 pts-probe 在 {} 录制的 {} 步桌面操作技能。", self.created_at_iso, self.events.len()),
             inputs: Vec::new(),
+            outputs: Vec::new(),
             steps,
+            workflow: None,
             privacy: PrivacyPolicy::default(),
         }
     }

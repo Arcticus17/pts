@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use pts_compiler::LlmConfig;
-use pts_core::{SafetyLevel, SkillPackage};
+use pts_core::{NodeKind, SafetyLevel, SkillPackage};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -44,6 +44,8 @@ struct StoredSettings {
     skills_dir: String,
     #[serde(default)]
     hidden_skills: Vec<String>,
+    #[serde(default)]
+    archived_skills: Vec<String>,
 }
 
 /// Red-light safety checkpoint inside a skill.
@@ -178,11 +180,14 @@ pub fn resolve_llm_config(cfg: &McpRegistryConfig) -> Result<LlmConfig, String> 
 /// Scans all active skill roots and returns every valid, non-hidden skill package.
 pub fn discover_skills(cfg: &McpRegistryConfig) -> Vec<RegisteredSkill> {
     let stored = load_stored_settings(cfg);
-    let hidden: HashSet<String> = stored
+    let mut hidden: HashSet<String> = stored
         .hidden_skills
         .iter()
         .map(|s| s.trim().to_ascii_lowercase())
         .collect();
+    for arch in &stored.archived_skills {
+        hidden.insert(arch.trim().to_ascii_lowercase());
+    }
 
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(dir) = &cfg.explicit_skills_dir {
@@ -229,7 +234,7 @@ pub fn discover_skills(cfg: &McpRegistryConfig) -> Vec<RegisteredSkill> {
             suffix += 1;
         }
 
-        let checkpoints = package
+        let mut checkpoints: Vec<ConfirmCheckpoint> = package
             .steps
             .iter()
             .filter_map(|step| match &step.safety {
@@ -241,6 +246,21 @@ pub fn discover_skills(cfg: &McpRegistryConfig) -> Vec<RegisteredSkill> {
                 SafetyLevel::Safe => None,
             })
             .collect();
+        if let Some(wf) = &package.workflow {
+            for node in &wf.nodes {
+                if let NodeKind::UiAction { step } = &node.kind {
+                    if let SafetyLevel::ConfirmBefore { reason } = &step.safety {
+                        if !checkpoints.iter().any(|c| c.step_id == step.id) {
+                            checkpoints.push(ConfirmCheckpoint {
+                                step_id: step.id.clone(),
+                                intent: node.label.clone(),
+                                reason: reason.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
 
         out.push(RegisteredSkill {
             tool_name,

@@ -4,20 +4,26 @@ import type {
   AsrEngineStatus,
   AsrInstallOutcome,
   AsrInstallProgress,
+  BranchRecordTarget,
   ExportReport,
+  ExtractSubskillResult,
   HotkeyBindResult,
+  HumanGatePromptPayload,
   ImportReport,
   LlmSettings,
   McpProbeReport,
   McpServerInfo,
   MicDeviceInfo,
   MicTestResult,
+  PatchSummary,
   RecordEventPayload,
   ReplayEventPayload,
   RetranscribeReport,
   RuntimeStatus,
   SkillPackage,
   SkillSummary,
+  WorkflowGraph,
+  WorkflowRunEvent,
 } from "./types";
 
 function isTauriRuntime(): boolean {
@@ -38,18 +44,46 @@ export const ptsBridge = {
     return invoke<string>("save_skill", { skillDir, pkg });
   },
 
+  async createBlankWorkflow(name?: string): Promise<string> {
+    return invoke<string>("create_blank_workflow", { name: name ?? null });
+  },
+
+  async validateWorkflowGraph(graph: WorkflowGraph): Promise<string[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke<string[]>("validate_workflow_graph", { graph });
+  },
+
+  async getSkillPatches(skillDir: string): Promise<Record<string, PatchSummary>> {
+    if (!isTauriRuntime()) return {};
+    return invoke<Record<string, PatchSummary>>("get_skill_patches", { skillDir });
+  },
+
+  async clearStepPatch(skillDir: string, stepId: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke<void>("clear_step_patch", { skillDir, stepId });
+  },
+
   async deleteSkill(skillDir: string): Promise<string> {
     return invoke<string>("delete_skill", { skillDir });
+  },
+
+  async setSkillArchived(skillDir: string, archived: boolean): Promise<void> {
+    return invoke<void>("set_skill_archived", { skillDir, archived });
   },
 
   async readSkillAsset(skillDir: string, relPath: string): Promise<string> {
     return invoke<string>("read_skill_asset", { skillDir, relPath });
   },
 
-  async startRecording(skillName?: string, enableVoice?: boolean): Promise<string> {
+  async startRecording(
+    skillName?: string,
+    enableVoice?: boolean,
+    branchTarget?: BranchRecordTarget | null,
+  ): Promise<string> {
     return invoke<string>("start_recording", {
       skillName: skillName ?? null,
       enableVoice: enableVoice ?? null,
+      branchTarget: branchTarget ?? null,
     });
   },
 
@@ -109,8 +143,17 @@ export const ptsBridge = {
     dryRun: boolean;
     heal: boolean;
     vars: Record<string, string>;
+    startNodeId?: string | null;
+    singleNodeOnly?: boolean;
   }): Promise<void> {
-    return invoke<void>("start_replay", params);
+    return invoke<void>("start_replay", {
+      skillDir: params.skillDir,
+      dryRun: params.dryRun,
+      heal: params.heal,
+      vars: params.vars,
+      startNodeId: params.startNodeId ?? null,
+      singleNodeOnly: params.singleNodeOnly ?? false,
+    });
   },
 
   async respondConfirmation(approved: boolean): Promise<void> {
@@ -121,8 +164,29 @@ export const ptsBridge = {
     return invoke<void>("respond_teach", { action });
   },
 
+  async respondHumanGate(
+    approved: boolean,
+    values: Record<string, unknown>,
+  ): Promise<void> {
+    return invoke<void>("respond_human_gate", { approved, values });
+  },
+
   async abortReplay(): Promise<void> {
     return invoke<void>("abort_replay");
+  },
+
+  async extractSubskill(params: {
+    parentSkillDir: string;
+    name: string;
+    nodeIds: string[];
+    graph: WorkflowGraph;
+  }): Promise<ExtractSubskillResult> {
+    return invoke<ExtractSubskillResult>("extract_subskill", {
+      parentSkillDir: params.parentSkillDir,
+      name: params.name,
+      nodeIds: params.nodeIds,
+      graph: params.graph,
+    });
   },
 
   async loadLlmSettings(): Promise<LlmSettings> {
@@ -243,6 +307,18 @@ export const ptsBridge = {
   async onReplayEvent(cb: (payload: ReplayEventPayload) => void): Promise<UnlistenFn> {
     if (!isTauriRuntime()) return () => {};
     return listen<ReplayEventPayload>("pts-replay-event", (e) => cb(e.payload));
+  },
+
+  async onWorkflowEvent(cb: (payload: WorkflowRunEvent) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<WorkflowRunEvent>("pts-workflow-event", (e) => cb(e.payload));
+  },
+
+  async onHumanGateRequired(
+    cb: (payload: HumanGatePromptPayload) => void,
+  ): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<HumanGatePromptPayload>("pts-human-gate-required", (e) => cb(e.payload));
   },
 
   async onAsrInstallEvent(cb: (payload: AsrInstallProgress) => void): Promise<UnlistenFn> {

@@ -2,11 +2,16 @@ pub mod config;
 pub mod healer;
 pub mod http;
 pub mod ir;
+pub mod node;
 
 pub use config::LlmConfig;
 pub use healer::{LocatorPatch, PatchStore, VlmHealResult, heal_with_vlm};
 pub use http::{HttpTransport, WinHttpTransport, base64_encode};
-pub use ir::{CompiledSkillIr, IrStep, bind_ir_to_skill, compile_with_llm};
+pub use ir::{
+    CompiledSkillIr, IrStageGroup, IrStep, bind_ir_to_skill, compile_with_llm,
+    compile_workflow_incremental,
+};
+pub use node::{LlmNodeOutput, run_llm_workflow_node};
 
 #[cfg(test)]
 mod tests {
@@ -327,14 +332,194 @@ mod tests {
         assert_eq!(
             pkg.steps[2].action,
             StepAction::Hotkey {
-                keys: vec!["Enter".into()]
+                keys: vec!["Enter".into()],
+                allow_desktop: false,
             }
         );
         assert_eq!(
             pkg.steps[3].action,
             StepAction::Hotkey {
-                keys: vec!["Ctrl".into(), "Shift".into(), "C".into()]
+                keys: vec!["Ctrl".into(), "Shift".into(), "C".into()],
+                allow_desktop: false,
             }
         );
+    }
+
+    #[test]
+    fn llm_workflow_node_supports_json_schema_and_vision_models() {
+        use pts_core::LlmResponseFormat;
+
+        use crate::node::run_llm_workflow_node;
+
+        let transport = MockTransport::new(vec![
+            json!({
+                "choices": [{
+                    "message": {
+                        "content": "```json\n{\"category\":\"紧急工单\",\"priority\":\"P0\"}\n```"
+                    }
+                }]
+            })
+            .to_string(),
+        ]);
+
+        let out = run_llm_workflow_node(
+            &transport,
+            &mock_cfg(),
+            "判断截图中工单类别",
+            "请分类当前工单",
+            LlmResponseFormat::JsonSchema,
+            &["category".into(), "priority".into()],
+            Some(&[0x89, 0x50, 0x4E, 0x47]),
+        )
+        .expect("vision json node should succeed");
+
+        assert_eq!(out.model_used, "gpt-4o");
+        let parsed = out.parsed_json.expect("parsed_json expected");
+        assert_eq!(parsed["category"], "紧急工单");
+        assert_eq!(parsed["priority"], "P0");
+    }
+
+    #[test]
+    fn workflow_incremental_compile_preserves_manual_branches_and_groups() {
+        use pts_core::{
+            ConditionBranch, ConditionClause, NodeErrorPolicy, NodeKind, NodePosition,
+            WorkflowEdge, WorkflowNode,
+        };
+
+        use crate::ir::compile_workflow_incremental;
+
+        let fresh_resp = json!({
+            "choices": [{
+                "message": {
+                    "content": json!({
+                        "name": "Edge 搜索",
+                        "description": "打开 Edge 搜索关键词",
+                        "inputs": [
+                            { "key": "query", "label": "关键词", "type": "string", "example": "go语言教程" }
+                        ],
+                        "steps": [
+                            { "source_event_id": "ev_01", "intent": "点击地址栏", "action": null, "safety": { "level": "safe" } },
+                            { "source_event_id": "ev_text_02", "intent": "输入 {{query}}", "action": { "type": "type_text", "text": "{{query}}" }, "safety": { "level": "safe" } },
+                            { "source_event_id": "ev_03", "intent": "点击发送", "action": null, "safety": { "level": "confirm_before", "reason": "确认发送" } }
+                        ],
+                        "groups": [
+                            { "title": "打开与输入", "color": "indigo", "step_ids": ["ev_01", "ev_text_02"] }
+                        ]
+                    }).to_string()
+                }
+            }]
+        })
+        .to_string();
+
+        let t1 = MockTransport::new(vec![fresh_resp]);
+        let mut pkg = compile_workflow_incremental(
+            &t1,
+            &mock_cfg(),
+            "edge-inc",
+            None,
+            Some(&sample_prepass()),
+            &[],
+            "2026-12-07T00:00:00Z",
+        )
+        .expect("fresh incremental compile should succeed");
+        let wf = pkg.workflow.as_mut().unwrap();
+        assert_eq!(wf.groups.len(), 1);
+        assert_eq!(wf.groups[0].title, "打开与输入");
+        assert!(wf.nodes.iter().all(|n| n.compiled));
+
+        wf.nodes.push(WorkflowNode {
+            id: "cond_1".into(),
+            label: "手工条件".into(),
+            position: NodePosition::default(),
+            group_id: None,
+            parent_loop_id: None,
+            compiled: true,
+            error_policy: NodeErrorPolicy::default(),
+            kind: NodeKind::Condition {
+                branches: vec![ConditionBranch {
+                    id: "case_0".into(),
+                    label: "分支".into(),
+                    logic: Default::default(),
+                    clauses: vec![ConditionClause::VarCompare {
+                        left_expr: "{{query}}".into(),
+                        op: Default::default(),
+                        right_expr: "go".into(),
+                    }],
+                }],
+            },
+        });
+        wf.nodes.push(WorkflowNode {
+            id: "branch_type_new".into(),
+            label: "在 notepad.exe 中输入「hello」".into(),
+            position: NodePosition::default(),
+            group_id: None,
+            parent_loop_id: None,
+            compiled: false,
+            error_policy: NodeErrorPolicy::default(),
+            kind: NodeKind::UiAction {
+                step: SkillStep {
+                    id: "branch_type_new".into(),
+                    intent: "在 notepad.exe 中输入「hello」".into(),
+                    spoken_note: None,
+                    action: StepAction::TypeText {
+                        text: "hello".into(),
+                    },
+                    locator: None,
+                    safety: SafetyLevel::Safe,
+                },
+            },
+        });
+        wf.edges.push(WorkflowEdge {
+            id: "e-man-1".into(),
+            source: "cond_1".into(),
+            source_handle: "case_0".into(),
+            target: "branch_type_new".into(),
+            target_handle: "in".into(),
+        });
+
+        let inc_resp = json!({
+            "choices": [{
+                "message": {
+                    "content": json!({
+                        "name": "增量补全",
+                        "description": "忽略",
+                        "inputs": [
+                            { "key": "greeting", "label": "问候语", "type": "string", "example": "hello" }
+                        ],
+                        "steps": [
+                            {
+                                "source_event_id": "branch_type_new",
+                                "intent": "在记事本输入 {{greeting}}",
+                                "action": { "type": "type_text", "text": "{{greeting}}" },
+                                "safety": { "level": "confirm_before", "reason": "确认发送" }
+                            }
+                        ]
+                    }).to_string()
+                }
+            }]
+        })
+        .to_string();
+
+        let t2 = MockTransport::new(vec![inc_resp]);
+        let updated = compile_workflow_incremental(
+            &t2,
+            &mock_cfg(),
+            "edge-inc",
+            Some(&pkg),
+            None,
+            &[],
+            "2026-12-07T00:00:00Z",
+        )
+        .expect("incremental compile on manual DAG should succeed");
+
+        let uwf = updated.workflow.as_ref().unwrap();
+        assert!(uwf.nodes.iter().any(|n| n.id == "cond_1"));
+        assert_eq!(uwf.groups.len(), 1);
+        assert!(uwf.edges.iter().any(|e| e.id == "e-man-1"));
+        let br = uwf.nodes.iter().find(|n| n.id == "branch_type_new").unwrap();
+        assert!(br.compiled);
+        assert_eq!(br.label, "在记事本输入 {{greeting}}");
+        assert!(updated.inputs.iter().any(|i| i.key == "query"));
+        assert!(updated.inputs.iter().any(|i| i.key == "greeting"));
     }
 }

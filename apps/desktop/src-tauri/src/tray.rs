@@ -114,7 +114,7 @@ pub fn toggle_record_from_shortcut(app: &AppHandle) {
     }
     hide_launcher_window(app);
     let voice_enabled = st.load_settings().voice_enabled;
-    if let Err(err) = start_recording_session(app.clone(), None, Some(voice_enabled)) {
+    if let Err(err) = start_recording_session(app.clone(), None, Some(voice_enabled), None) {
         eprintln!("[pts-tray] shortcut start_recording failed: {err}");
         show_main_window(app);
     }

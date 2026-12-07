@@ -34,14 +34,15 @@
 
   const rows = $derived.by<PaletteRow[]>(() => {
     const q = query.trim().toLowerCase();
+    const activeSkills = skills.filter((s) => !s.archived);
     const matchedSkills = q
-      ? skills.filter(
+      ? activeSkills.filter(
           (s) =>
             s.name.toLowerCase().includes(q) ||
             s.description.toLowerCase().includes(q) ||
             s.id.toLowerCase().includes(q),
         )
-      : skills;
+      : activeSkills;
 
     const out: PaletteRow[] = matchedSkills.map((skill) => ({ kind: "skill", skill }));
 

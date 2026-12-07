@@ -52,6 +52,14 @@ pub fn crc32_ieee(data: &[u8]) -> u32 {
     !crc
 }
 
+fn is_allowed_skill_rel_parts(parts: &[&str]) -> bool {
+    match parts {
+        [file] => *file == "skill.json" || *file == "SKILL.md",
+        ["assets", file] => file.ends_with(".png"),
+        _ => false,
+    }
+}
+
 /// Validates and normalizes an archive-relative path (prevents Zip Slip & disallows unexpected files).
 pub fn sanitize_archive_path(raw: &str) -> Result<String, PtsError> {
     let normalized = raw.replace('\\', "/");
@@ -74,9 +82,13 @@ pub fn sanitize_archive_path(raw: &str) -> Result<String, PtsError> {
             "archive path contains traversal segment: {raw}"
         )));
     }
-    let allowed = trimmed == "skill.json"
-        || trimmed == "SKILL.md"
-        || (parts.len() == 2 && parts[0] == "assets" && parts[1].ends_with(".png"));
+    let allowed = is_allowed_skill_rel_parts(&parts)
+        || (parts.len() >= 3
+            && parts[0] == "subskills"
+            && parts[1]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            && is_allowed_skill_rel_parts(&parts[2..]));
     if !allowed {
         return Err(PtsError::InvalidArgument(format!(
             "disallowed file inside .skill archive: {raw}"

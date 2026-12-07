@@ -1,11 +1,22 @@
 <script lang="ts">
   import Icons from "./Icons.svelte";
-  import type { ReplayEventPayload, SkillPackage, SkillStep } from "../types";
+  import WorkflowCanvas from "./WorkflowCanvas.svelte";
+  import { ensureSkillWorkflow } from "../workflowUtils";
+  import type {
+    NodeRunState,
+    PatchSummary,
+    ReplayEventPayload,
+    SkillPackage,
+    SkillStep,
+    WorkflowGraph,
+  } from "../types";
 
   type StepFilter = "all" | "type" | "click" | "hotkey" | "redlight" | "spoken";
 
   let {
     skill = $bindable(),
+    viewMode = $bindable(),
+    selectedNodeId = $bindable(),
     varValues,
     exportBarOpen = $bindable(),
     exportRedactText = $bindable(),
@@ -20,6 +31,8 @@
     audioSegmentCount,
     thumbnails,
     replayLogs,
+    nodeRunStates,
+    skillPatches,
     onMarkDirty,
     onRun,
     onAbort,
@@ -35,8 +48,13 @@
     onPromoteVar,
     onToggleInspector,
     onPreviewImage,
+    onToast,
+    onExtractSubskill,
+    onRecordBranch,
   }: {
     skill: SkillPackage;
+    viewMode: "canvas" | "list";
+    selectedNodeId: string | null;
     varValues: Record<string, string>;
     exportBarOpen: boolean;
     exportRedactText: boolean;
@@ -51,6 +69,8 @@
     audioSegmentCount: number;
     thumbnails: Record<string, string>;
     replayLogs: ReplayEventPayload[];
+    nodeRunStates: Record<string, NodeRunState>;
+    skillPatches: Record<string, PatchSummary>;
     onMarkDirty: () => void;
     onRun: (dryRun: boolean) => void;
     onAbort: () => void;
@@ -66,7 +86,23 @@
     onPromoteVar: (idx: number) => void;
     onToggleInspector: () => void;
     onPreviewImage: (payload: { src: string; stepNumber: string; caption: string }) => void;
+    onToast: (tone: "info" | "ok" | "err", text: string) => void;
+    onExtractSubskill?: (nodeIds: string[]) => void;
+    onRecordBranch?: (target: {
+      edgeId?: string;
+      sourceNodeId: string;
+      sourceHandle: string;
+      targetNodeId?: string;
+      targetHandle?: string;
+      parentLoopId?: string | null;
+    }) => void;
   } = $props();
+
+  const activeGraph = $derived(skill.workflow ?? ensureSkillWorkflow(skill));
+
+  function updateGraph(next: WorkflowGraph) {
+    skill = { ...skill, workflow: next };
+  }
 
   let stepFilter = $state<StepFilter>("all");
   let stepQuery = $state("");
@@ -141,13 +177,13 @@
   }
 </script>
 
-<div class="orchestrator">
+<div class="orchestrator" class:canvas-mode={viewMode === "canvas"}>
   <header class="cmd-header">
     <div class="cmd-top-row">
       <div class="meta-crumbs">
         <span class="skill-id mono">{skill.id}</span>
         <span class="crumb-sep">·</span>
-        <span class="tabular">{skill.steps.length} 步</span>
+        <span class="tabular">{activeGraph.nodes.length} 节点 / {skill.steps.length} 步</span>
         {#if skill.inputs.length > 0}
           <span class="crumb-sep">·</span>
           <span class="crumb-var tabular">{skill.inputs.length} 个变量</span>
@@ -293,9 +329,96 @@
           <span>导出 .skill</span>
         </button>
       </div>
+
+      <div class="view-switch" role="tablist" aria-label="视图模式切换">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={viewMode === "canvas"}
+          class="view-tab"
+          class:active={viewMode === "canvas"}
+          onclick={() => (viewMode = "canvas")}
+        >
+          <Icons name="workflow" size={13} />
+          <span>画布编排</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={viewMode === "list"}
+          class="view-tab"
+          class:active={viewMode === "list"}
+          onclick={() => {
+            selectedNodeId = null;
+            viewMode = "list";
+          }}
+        >
+          <Icons name="list" size={13} />
+          <span>线性清单</span>
+        </button>
+      </div>
     </div>
   </header>
 
+  {#if viewMode === "canvas"}
+    {#if exportBarOpen}
+      <div class="canvas-export-wrap">
+        <section class="export-drawer" aria-label="导出隐私分享设置">
+          <div class="export-head">
+            <div>
+              <strong>导出隐私脱敏 .skill 分享包</strong>
+              <p>白名单仅打包 <code>skill.json</code>、<code>SKILL.md</code> 与关键帧截图，自动排除本地录音与私有补丁。</p>
+            </div>
+          </div>
+          <div class="export-options">
+            <label class="check-opt">
+              <input type="checkbox" bind:checked={exportRedactText} />
+              <span>自动脱敏敏感文本（本地路径、API 密钥、手机号、邮箱及隐私声明字段）</span>
+            </label>
+            <label class="check-opt">
+              <input type="checkbox" bind:checked={exportBlurScreenshots} />
+              <span>关键帧背景隐私马赛克（仅保留红框目标区域清晰，其余屏幕背景自动模糊）</span>
+            </label>
+          </div>
+          <div class="export-actions">
+            <button
+              class="btn-ghost"
+              type="button"
+              onclick={() => (exportBarOpen = false)}
+              disabled={exporting}
+            >
+              取消
+            </button>
+            <button
+              class="btn-primary"
+              type="button"
+              onclick={onExportSkill}
+              disabled={exporting}
+            >
+              <Icons name="download" size={13} />
+              <span>{exporting ? "正在打包…" : "选择位置并导出 .skill"}</span>
+            </button>
+          </div>
+        </section>
+      </div>
+    {/if}
+
+    <WorkflowCanvas
+      bind:graph={
+        () => activeGraph,
+        (next) => updateGraph(next)
+      }
+      bind:selectedNodeId
+      {replaying}
+      {thumbnails}
+      {nodeRunStates}
+      {skillPatches}
+      {onMarkDirty}
+      {onToast}
+      {onExtractSubskill}
+      {onRecordBranch}
+    />
+  {:else}
   <div class="canvas-body">
     {#if exportBarOpen}
       <section class="export-drawer" aria-label="导出隐私分享设置">
@@ -645,6 +768,7 @@
       {/if}
     </section>
   </div>
+  {/if}
 </div>
 
 <style>
@@ -652,6 +776,45 @@
     display: flex;
     flex-direction: column;
     min-width: 0;
+  }
+
+  .orchestrator.canvas-mode {
+    flex: 1;
+    min-height: 0;
+    height: 100%;
+    overflow: hidden;
+  }
+
+  .view-switch {
+    margin-left: auto;
+    display: inline-flex;
+    padding: 2px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    gap: 2px;
+  }
+
+  .view-tab {
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 5px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--ink-muted);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .view-tab.active {
+    background: var(--bg-surface);
+    color: var(--ink);
+    box-shadow: var(--shadow-xs);
+  }
+
+  .canvas-export-wrap {
+    padding: 12px 24px 0;
   }
 
   .cmd-header {

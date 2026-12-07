@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -11,6 +11,7 @@ use pts_compiler::LlmConfig;
 use pts_core::SkillPackage;
 use pts_win::GlobalHotkeyManager;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 fn default_voice_enabled() -> bool {
     true
@@ -57,6 +58,10 @@ pub struct LlmSettings {
     /// prevent `remove_dir_all`.
     #[serde(default)]
     pub hidden_skills: Vec<String>,
+    /// Skill directories archived by the user (hidden from the active library list, yet preserved on
+    /// disk and still callable as SubSkills).
+    #[serde(default)]
+    pub archived_skills: Vec<String>,
     /// Hide the main studio window into the Windows system tray when clicking the close button.
     #[serde(default = "default_minimize_to_tray")]
     pub minimize_to_tray: bool,
@@ -95,6 +100,7 @@ impl Default for LlmSettings {
             asr_api_model: "FunAudioLLM/SenseVoiceSmall".into(),
             mic_device_index: None,
             hidden_skills: Vec::new(),
+            archived_skills: Vec::new(),
             minimize_to_tray: true,
             launcher_hotkey: default_launcher_hotkey(),
             record_hotkey: default_record_hotkey(),
@@ -169,6 +175,15 @@ pub struct SkillSummary {
     pub has_session: bool,
     pub audio_segment_count: usize,
     pub source: String,
+    #[serde(default)]
+    pub archived: bool,
+}
+
+/// Response sent from the UI when a `HumanGate` workflow node awaits approval or variable input.
+#[derive(Debug, Clone)]
+pub struct HumanGateResponse {
+    pub approved: bool,
+    pub values: HashMap<String, Value>,
 }
 
 /// Shared Tauri application state for PTS Desktop.
@@ -183,6 +198,7 @@ pub struct DesktopState {
     pub asr_install_cancel: Mutex<Option<Arc<AtomicBool>>>,
     pub pending_confirm: Mutex<Option<Sender<bool>>>,
     pub pending_teach: Mutex<Option<Sender<String>>>,
+    pub pending_human_gate: Mutex<Option<Sender<HumanGateResponse>>>,
     pub quitting: AtomicBool,
     pub hotkey_manager: Mutex<Option<GlobalHotkeyManager>>,
     pub launcher_shown_at: Mutex<Option<Instant>>,
@@ -272,6 +288,7 @@ impl DesktopState {
             asr_install_cancel: Mutex::new(None),
             pending_confirm: Mutex::new(None),
             pending_teach: Mutex::new(None),
+            pending_human_gate: Mutex::new(None),
             quitting: AtomicBool::new(false),
             hotkey_manager: Mutex::new(None),
             launcher_shown_at: Mutex::new(None),
@@ -423,27 +440,48 @@ impl DesktopState {
         Ok(())
     }
 
+    /// Archives or unarchives a skill directory in `settings.json` without removing its files on disk.
+    pub fn set_skill_archived(&self, dir_path: &str, archived: bool) -> Result<(), String> {
+        let key = dir_path.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return Ok(());
+        }
+        let mut settings = self.load_settings();
+        settings
+            .archived_skills
+            .retain(|p| p.trim().to_ascii_lowercase() != key);
+        if archived {
+            settings.archived_skills.push(dir_path.trim().to_string());
+        }
+        self.save_settings(&settings)
+    }
+
     pub fn scan_skills(&self, extra_skills_dir: Option<&Path>) -> Vec<SkillSummary> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        let hidden: HashSet<String> = self
-            .load_settings()
+        let settings = self.load_settings();
+        let hidden: HashSet<String> = settings
             .hidden_skills
             .into_iter()
-            .map(|p| p.to_ascii_lowercase())
+            .map(|p| p.trim().to_ascii_lowercase())
+            .collect();
+        let archived: HashSet<String> = settings
+            .archived_skills
+            .into_iter()
+            .map(|p| p.trim().to_ascii_lowercase())
             .collect();
 
         let active = self.active_skills_dir();
-        collect_skills_from(&active, "skills", &mut out, &mut seen, &hidden);
-        collect_skills_from(&self.skills_dir, "skills", &mut out, &mut seen, &hidden);
+        collect_skills_from(&active, "skills", &mut out, &mut seen, &hidden, &archived);
+        collect_skills_from(&self.skills_dir, "skills", &mut out, &mut seen, &hidden, &archived);
         if let Some(home) = &self.legacy_home_root {
-            collect_skills_from(&home.join("skills"), "skills", &mut out, &mut seen, &hidden);
+            collect_skills_from(&home.join("skills"), "skills", &mut out, &mut seen, &hidden, &archived);
         }
         if let Some(extra) = extra_skills_dir {
-            collect_skills_from(extra, "skills", &mut out, &mut seen, &hidden);
+            collect_skills_from(extra, "skills", &mut out, &mut seen, &hidden, &archived);
         }
         if let Some(probe_dir) = &self.probe_runs_dir {
-            collect_skills_from(probe_dir, "probe-runs", &mut out, &mut seen, &hidden);
+            collect_skills_from(probe_dir, "probe-runs", &mut out, &mut seen, &hidden, &archived);
         }
         out.sort_by(|a, b| b.id.cmp(&a.id));
         out
@@ -470,6 +508,7 @@ fn collect_skills_from(
     out: &mut Vec<SkillSummary>,
     seen: &mut HashSet<String>,
     hidden: &HashSet<String>,
+    archived: &HashSet<String>,
 ) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -480,7 +519,7 @@ fn collect_skills_from(
             continue;
         }
         let key = dir.to_string_lossy().to_ascii_lowercase();
-        if hidden.contains(&key) || !seen.insert(key) {
+        if hidden.contains(&key) || !seen.insert(key.clone()) {
             continue;
         }
         let skill_file = dir.join("skill.json");
@@ -503,6 +542,7 @@ fn collect_skills_from(
             has_session: dir.join("session.json").is_file(),
             audio_segment_count: count_recorded_audio_segments(&dir.join("assets").join("audio")),
             source: source.to_string(),
+            archived: archived.contains(&key),
         });
     }
 }

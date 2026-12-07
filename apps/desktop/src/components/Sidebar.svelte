@@ -20,8 +20,11 @@
     onStartRecord,
     onToggleVoice,
     onSelectSkill,
+    onCreateBlankWorkflow,
     onImportSkill,
     onRefreshSkills,
+    onArchiveSkill,
+    onDeleteSkill,
     onOpenLauncher,
     onPickSkillsDir,
     onToggleSettings,
@@ -41,19 +44,49 @@
     onStartRecord: () => void;
     onToggleVoice: () => void;
     onSelectSkill: (dir: string) => void;
+    onCreateBlankWorkflow: () => void;
     onImportSkill: () => void;
     onRefreshSkills: () => void;
+    onArchiveSkill: (dir: string, archived: boolean) => void;
+    onDeleteSkill: (dir: string) => void;
     onOpenLauncher: () => void;
     onPickSkillsDir: () => void;
     onToggleSettings: () => void;
   } = $props();
 
   let searchQuery = $state("");
+  let showArchived = $state(false);
+  let confirmDeleteDir = $state<string | null>(null);
+  let confirmTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const activeSkills = $derived(skills.filter((s) => !s.archived));
+  const archivedSkills = $derived(skills.filter((s) => Boolean(s.archived)));
+  const currentBucket = $derived(showArchived ? archivedSkills : activeSkills);
+
+  $effect(() => {
+    if (showArchived && archivedSkills.length === 0) {
+      showArchived = false;
+    }
+  });
+
+  function requestDelete(dirPath: string) {
+    if (confirmDeleteDir === dirPath) {
+      if (confirmTimer) clearTimeout(confirmTimer);
+      confirmDeleteDir = null;
+      onDeleteSkill(dirPath);
+      return;
+    }
+    if (confirmTimer) clearTimeout(confirmTimer);
+    confirmDeleteDir = dirPath;
+    confirmTimer = setTimeout(() => {
+      if (confirmDeleteDir === dirPath) confirmDeleteDir = null;
+    }, 3200);
+  }
 
   const filteredSkills = $derived.by(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return skills;
-    return skills.filter(
+    if (!q) return currentBucket;
+    return currentBucket.filter(
       (s) =>
         s.name.toLowerCase().includes(q) ||
         s.description.toLowerCase().includes(q) ||
@@ -133,10 +166,32 @@
 
   <div class="lib-head">
     <div class="lib-title">
-      <span>技能库</span>
-      <span class="lib-count mono">{skills.length}</span>
+      <span>{showArchived ? "已归档" : "技能库"}</span>
+      <span class="lib-count mono">{showArchived ? archivedSkills.length : activeSkills.length}</span>
+      {#if archivedSkills.length > 0 || showArchived}
+        <button
+          type="button"
+          class="archive-tab-btn"
+          class:active={showArchived}
+          onclick={() => (showArchived = !showArchived)}
+          title={showArchived ? "返回活跃技能库" : "查看已归档技能并可随时恢复"}
+        >
+          <Icons name={showArchived ? "arrow-left" : "archive"} size={11} />
+          <span>{showArchived ? "返回" : `归档 (${archivedSkills.length})`}</span>
+        </button>
+      {/if}
     </div>
     <div class="lib-actions">
+      <button
+        type="button"
+        class="icon-btn small"
+        title="新建空白工作流 (Start → End)"
+        aria-label="新建空白工作流"
+        onclick={onCreateBlankWorkflow}
+        disabled={recording || replaying}
+      >
+        <Icons name="plus" size={13} />
+      </button>
       <button
         type="button"
         class="icon-btn small"
@@ -159,7 +214,7 @@
     </div>
   </div>
 
-  {#if skills.length > 0}
+  {#if currentBucket.length > 0}
     <div class="search-box">
       <span class="search-ico" aria-hidden="true">
         <Icons name="search" size={13} />
@@ -185,10 +240,16 @@
   {/if}
 
   <nav class="skill-list" aria-label="已录制技能列表">
-    {#if skills.length === 0}
+    {#if currentBucket.length === 0}
       <div class="rail-empty">
-        <p>尚无本地技能</p>
-        <span>点击上方「开始演示录制」操作一遍软件，或导入他人分享的 <code>.skill</code> 包。</span>
+        <p>{showArchived ? "暂无已归档技能" : "尚无本地技能"}</p>
+        <span>
+          {#if showArchived}
+            归档后的技能会保存在此处，不影响文件与子技能调用。
+          {:else}
+            点击上方「开始演示录制」操作一遍软件，或导入他人分享的 <code>.skill</code> 包。
+          {/if}
+        </span>
       </div>
     {:else if filteredSkills.length === 0}
       <div class="rail-empty">
@@ -198,32 +259,65 @@
     {:else}
       {#each filteredSkills as item (item.dir_path)}
         {@const isActive = selectedDir === item.dir_path && !settingsOpen}
-        <button
-          type="button"
-          class="skill-item"
-          class:active={isActive}
-          aria-current={isActive ? "page" : undefined}
-          onclick={() => onSelectSkill(item.dir_path)}
-        >
-          <div class="skill-item-top">
-            <span class="skill-name">{item.name}</span>
+        {@const isArchived = Boolean(item.archived)}
+        {@const isDelConfirm = confirmDeleteDir === item.dir_path}
+        <div class="skill-item" class:active={isActive} class:archived-card={isArchived}>
+          <button
+            type="button"
+            class="skill-select-btn"
+            aria-current={isActive ? "page" : undefined}
+            onclick={() => onSelectSkill(item.dir_path)}
+          >
+            <div class="skill-item-top">
+              <span class="skill-name">{item.name}</span>
+            </div>
+            <div class="skill-meta tabular">
+              <span class="meta-steps">{item.step_count} 步</span>
+              {#if item.input_count > 0}
+                <span class="meta-chip var">{item.input_count} 变量</span>
+              {/if}
+              {#if (item.audio_segment_count ?? 0) > 0}
+                <span class="meta-chip voice" title={`包含 ${item.audio_segment_count} 段语音讲解`}>
+                  <Icons name="mic" size={10} />
+                  <span>{item.audio_segment_count}</span>
+                </span>
+              {/if}
+              {#if item.source === "probe-runs"}
+                <span class="meta-chip probe">探针</span>
+              {/if}
+            </div>
+          </button>
+
+          <div class="skill-item-actions" role="group" aria-label={`${item.name} 操作`}>
+            <button
+              type="button"
+              class="skill-act-btn"
+              disabled={recording || replaying}
+              title={isArchived
+                ? "取消归档并恢复到活跃技能库"
+                : "归档（从活跃列表收起，保留磁盘文件与 SubSkill 引用）"}
+              aria-label={isArchived ? "取消归档" : "归档该技能"}
+              onclick={() => onArchiveSkill(item.dir_path, !isArchived)}
+            >
+              <Icons name={isArchived ? "archive-restore" : "archive"} size={12} />
+            </button>
+            <button
+              type="button"
+              class="skill-act-btn del"
+              class:confirming={isDelConfirm}
+              disabled={recording || replaying}
+              title={isDelConfirm ? "再次点击彻底删除该技能" : "删除该技能"}
+              aria-label={isDelConfirm ? "确认删除该技能" : "删除该技能"}
+              onclick={() => requestDelete(item.dir_path)}
+            >
+              {#if isDelConfirm}
+                <span class="del-confirm-txt">确认</span>
+              {:else}
+                <Icons name="trash" size={12} />
+              {/if}
+            </button>
           </div>
-          <div class="skill-meta tabular">
-            <span class="meta-steps">{item.step_count} 步</span>
-            {#if item.input_count > 0}
-              <span class="meta-chip var">{item.input_count} 变量</span>
-            {/if}
-            {#if (item.audio_segment_count ?? 0) > 0}
-              <span class="meta-chip voice" title={`包含 ${item.audio_segment_count} 段语音讲解`}>
-                <Icons name="mic" size={10} />
-                <span>{item.audio_segment_count}</span>
-              </span>
-            {/if}
-            {#if item.source === "probe-runs"}
-              <span class="meta-chip probe">探针</span>
-            {/if}
-          </div>
-        </button>
+        </div>
       {/each}
     {/if}
   </nav>
@@ -495,6 +589,28 @@
     font-size: 10.5px;
   }
 
+  .archive-tab-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 20px;
+    padding: 0 6px;
+    border-radius: 99px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--ink-secondary);
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    transition: background 120ms, border-color 120ms, color 120ms;
+  }
+
+  .archive-tab-btn:hover,
+  .archive-tab-btn.active {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
   .lib-actions {
     display: inline-flex;
     align-items: center;
@@ -583,12 +699,11 @@
 
   .skill-item {
     position: relative;
-    text-align: left;
-    padding: 8px 10px 8px 12px;
+    padding: 7px 6px 7px 11px;
     border-radius: var(--radius-sm);
     border: 1px solid transparent;
     display: flex;
-    flex-direction: column;
+    align-items: center;
     gap: 4px;
     transition: background 120ms var(--ease-snappy), border-color 120ms var(--ease-snappy);
   }
@@ -603,6 +718,10 @@
     box-shadow: var(--shadow-xs);
   }
 
+  .skill-item.archived-card {
+    opacity: 0.88;
+  }
+
   .skill-item.active::before {
     content: "";
     position: absolute;
@@ -614,12 +733,65 @@
     background: var(--accent);
   }
 
+  .skill-select-btn {
+    flex: 1;
+    min-width: 0;
+    text-align: left;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
   .skill-item-top {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 6px;
     min-width: 0;
+  }
+
+  .skill-item-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+    opacity: 0.56;
+    transition: opacity 120ms var(--ease-snappy);
+  }
+
+  .skill-item:hover .skill-item-actions,
+  .skill-item.active .skill-item-actions,
+  .skill-item-actions:focus-within {
+    opacity: 1;
+  }
+
+  .skill-act-btn {
+    min-width: 22px;
+    height: 22px;
+    padding: 0 3px;
+    border-radius: 5px;
+    color: var(--ink-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 120ms, color 120ms;
+  }
+
+  .skill-act-btn:hover:not(:disabled) {
+    background: var(--bg-subtle);
+    color: var(--ink);
+  }
+
+  .skill-act-btn.del:hover:not(:disabled),
+  .skill-act-btn.del.confirming {
+    background: var(--danger-soft);
+    color: var(--danger);
+  }
+
+  .del-confirm-txt {
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1;
   }
 
   .skill-name {

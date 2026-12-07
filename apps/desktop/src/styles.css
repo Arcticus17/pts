@@ -158,6 +158,9 @@ body {
   caret-color: var(--accent);
 }
 
+html.transparent-window,
+html:has(body.hud-body),
+html:has(body.launcher-body),
 body.hud-body,
 body.launcher-body {
   background: transparent !important;

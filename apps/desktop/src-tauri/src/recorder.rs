@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use pts_asr::{VadConfig, VoiceRecorder};
 use pts_core::{
-    AppMatch, GrayImage, LocatorBundle, PrepassConfig, ProbeSession, RawClickEvent, RawEvent,
-    RawKeyEvent, RawTextCommit, RectPx, VisualLocator, attach_speech_to_skill,
+    AppMatch, GrayImage, LocatorBundle, NodeErrorPolicy, NodeKind, NodePosition, PrepassConfig,
+    ProbeSession, RawClickEvent, RawEvent, RawKeyEvent, RawTextCommit, RectPx, VisualLocator,
+    WORKFLOW_SCHEMA_VERSION, WorkflowEdge, WorkflowNode, attach_speech_to_skill,
     render_interleaved_timeline, render_skill_markdown, run_prepass,
 };
 use pts_win::{
@@ -17,10 +18,30 @@ use pts_win::{
     enable_per_monitor_v2_dpi, extract_dominant_ocr_text, foreground_window, is_desktop_window,
     process_is_elevated, window_at_point,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition};
 
 use crate::state::{DesktopState, timestamp_skill_id, utc_iso_now};
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BranchInsertTarget {
+    pub parent_skill_dir: String,
+    #[serde(default)]
+    pub edge_id: Option<String>,
+    pub source_node_id: String,
+    #[serde(default = "default_branch_out_handle")]
+    pub source_handle: String,
+    #[serde(default)]
+    pub target_node_id: Option<String>,
+    #[serde(default)]
+    pub target_handle: Option<String>,
+    #[serde(default)]
+    pub parent_loop_id: Option<String>,
+}
+
+fn default_branch_out_handle() -> String {
+    "out".to_string()
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RecordEventPayload {
@@ -128,9 +149,13 @@ pub fn show_hud_top_center(app: &AppHandle) {
         if let Ok(Some(monitor)) = hud.primary_monitor() {
             let work = monitor.work_area();
             let scale = monitor.scale_factor();
-            let hud_w = (380.0 * scale).round() as i32;
-            let x = work.position.x + (work.size.width as i32 - hud_w) / 2;
-            let y = work.position.y + (12.0 * scale).round() as i32;
+            let hud_w = (420.0 * scale).round() as i32;
+            let hud_h = (76.0 * scale).round() as i32;
+            // Anchor to bottom-right of work area so the always-on-top capsule never overlaps
+            // top browser address bars / tabs (e.g. Chrome Omnibox) or center-left Windows Search.
+            // Extra outer padding inside the 420x76 transparent window prevents drop-shadow clipping.
+            let x = work.position.x + work.size.width as i32 - hud_w - (6.0 * scale).round() as i32;
+            let y = work.position.y + work.size.height as i32 - hud_h;
             let _ = hud.set_position(PhysicalPosition::new(x, y));
         }
         let _ = hud.show();
@@ -184,10 +209,176 @@ fn prepare_skill_out_dir(app: &AppHandle, skill_id: &str) -> Result<PathBuf, Str
     ))
 }
 
+fn prepare_branch_scratch_dir(app: &AppHandle, branch_id: &str) -> Result<PathBuf, String> {
+    let state = app.state::<DesktopState>();
+    let dir = state.data_root.join(".branch-rec").join(branch_id);
+    fs::create_dir_all(dir.join("assets"))
+        .map_err(|e| format!("无法创建局部插录临时目录: {e}"))?;
+    Ok(dir)
+}
+
+fn splice_recorded_branch_into_parent(
+    bt: &BranchInsertTarget,
+    branch_dir: &PathBuf,
+    recorded: &pts_core::SkillPackage,
+) -> Result<(usize, String), String> {
+    let parent_dir = PathBuf::from(&bt.parent_skill_dir);
+    let skill_path = parent_dir.join("skill.json");
+    let raw = fs::read_to_string(&skill_path)
+        .map_err(|e| format!("读取目标工作流 skill.json 失败: {e}"))?;
+    let mut parent_pkg: pts_core::SkillPackage = serde_json::from_str(&raw)
+        .map_err(|e| format!("解析目标工作流失败: {e}"))?;
+    parent_pkg.schema_version = WORKFLOW_SCHEMA_VERSION;
+    parent_pkg.ensure_workflow();
+
+    let wf = parent_pkg
+        .workflow
+        .as_mut()
+        .ok_or_else(|| "目标技能缺少 workflow 图结构".to_string())?;
+
+    let src_node_pos = wf
+        .nodes
+        .iter()
+        .find(|n| n.id == bt.source_node_id)
+        .map(|n| (n.position.x, n.position.y, n.parent_loop_id.clone()));
+    let dst_node_pos = bt
+        .target_node_id
+        .as_deref()
+        .and_then(|tid| wf.nodes.iter().find(|n| n.id == tid))
+        .map(|n| (n.position.x, n.position.y));
+
+    let effective_loop_parent = bt
+        .parent_loop_id
+        .clone()
+        .or_else(|| src_node_pos.as_ref().and_then(|(_, _, lp)| lp.clone()));
+
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        % 1_000_000;
+    let prefix = format!("br{millis}");
+    fs::create_dir_all(parent_dir.join("assets"))
+        .map_err(|e| format!("创建目标 assets 目录失败: {e}"))?;
+
+    let existing_ids: std::collections::HashSet<String> =
+        wf.nodes.iter().map(|n| n.id.clone()).collect();
+    let mut inserted_ids = Vec::with_capacity(recorded.steps.len());
+
+    let (base_x, base_y) = match (src_node_pos, dst_node_pos) {
+        (Some((sx, sy, _)), Some((dx, dy))) => ((sx + dx) / 2.0, (sy + dy) / 2.0 + 36.0),
+        (Some((sx, sy, _)), None) => (sx + 300.0, sy + 24.0),
+        _ => (280.0, 220.0),
+    };
+
+    for (idx, step_orig) in recorded.steps.iter().enumerate() {
+        let mut step = step_orig.clone();
+        let mut nid = format!("{prefix}_{:02}", idx + 1);
+        let mut seq = 1usize;
+        while existing_ids.contains(&nid) || inserted_ids.contains(&nid) {
+            seq += 1;
+            nid = format!("{prefix}_{:02}_{seq}", idx + 1);
+        }
+        step.id = nid.clone();
+
+        if let Some(loc) = step.locator.as_mut() {
+            for rel_slot in [&mut loc.visual.crop_path, &mut loc.visual.context_path] {
+                if let Some(rel) = rel_slot.take() {
+                    let src_asset = branch_dir.join(&rel);
+                    if src_asset.is_file() {
+                        let fname = PathBuf::from(&rel)
+                            .file_name()
+                            .map(|f| f.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| format!("step-{idx}.png"));
+                        let new_rel = format!("assets/{prefix}-{fname}");
+                        let _ = fs::copy(&src_asset, parent_dir.join(&new_rel));
+                        *rel_slot = Some(new_rel);
+                    }
+                }
+            }
+        }
+
+        let pos = NodePosition {
+            x: (base_x + (idx as f64) * 280.0).round(),
+            y: base_y.round(),
+        };
+        let label = if step.intent.trim().is_empty() {
+            format!("插录步骤 {}", idx + 1)
+        } else {
+            step.intent.clone()
+        };
+        wf.nodes.push(WorkflowNode {
+            id: nid.clone(),
+            label,
+            position: pos,
+            group_id: None,
+            parent_loop_id: effective_loop_parent.clone(),
+            compiled: false,
+            error_policy: NodeErrorPolicy::default(),
+            kind: NodeKind::UiAction { step },
+        });
+        inserted_ids.push(nid);
+    }
+
+    if inserted_ids.is_empty() {
+        return Ok((0, parent_dir.to_string_lossy().into_owned()));
+    }
+
+    // Remove the replaced edge if one existed.
+    if let Some(eid) = bt.edge_id.as_deref() {
+        wf.edges.retain(|e| e.id != eid);
+    } else {
+        wf.edges.retain(|e| {
+            !(e.source == bt.source_node_id && e.source_handle == bt.source_handle)
+        });
+    }
+
+    // Connect source -> first inserted
+    wf.edges.push(WorkflowEdge {
+        id: format!("e-{prefix}-in"),
+        source: bt.source_node_id.clone(),
+        source_handle: bt.source_handle.clone(),
+        target: inserted_ids[0].clone(),
+        target_handle: "in".into(),
+    });
+    // Chain inserted[i] -> inserted[i + 1]
+    for i in 0..inserted_ids.len().saturating_sub(1) {
+        wf.edges.push(WorkflowEdge {
+            id: format!("e-{prefix}-mid-{i}"),
+            source: inserted_ids[i].clone(),
+            source_handle: "out".into(),
+            target: inserted_ids[i + 1].clone(),
+            target_handle: "in".into(),
+        });
+    }
+    // Connect last inserted -> optional target
+    if let Some(tid) = &bt.target_node_id {
+        wf.edges.push(WorkflowEdge {
+            id: format!("e-{prefix}-out"),
+            source: inserted_ids[inserted_ids.len() - 1].clone(),
+            source_handle: "out".into(),
+            target: tid.clone(),
+            target_handle: bt
+                .target_handle
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "in".into()),
+        });
+    }
+
+    parent_pkg.sync_from_workflow();
+    let json = serde_json::to_string_pretty(&parent_pkg).map_err(|e| e.to_string())?;
+    fs::write(&skill_path, json).map_err(|e| format!("保存主工作流失败: {e}"))?;
+    let _ = fs::write(parent_dir.join("SKILL.md"), render_skill_markdown(&parent_pkg));
+
+    Ok((inserted_ids.len(), parent_dir.to_string_lossy().into_owned()))
+}
+
 pub fn start_recording_session(
     app: AppHandle,
     skill_name: Option<String>,
     enable_voice: Option<bool>,
+    branch_target: Option<BranchInsertTarget>,
 ) -> Result<String, String> {
     let state = app.state::<DesktopState>();
     let saved_settings = state.load_settings();
@@ -200,7 +391,11 @@ pub fn start_recording_session(
         .unwrap_or_else(|| format!("新录制技能 {}", &skill_id[skill_id.len().saturating_sub(4)..]));
 
     // Prepare output directory BEFORE acquiring `recorder_stop` so directory errors never leak state.
-    let out_dir = prepare_skill_out_dir(&app, &skill_id)?;
+    let out_dir = if branch_target.is_some() {
+        prepare_branch_scratch_dir(&app, &skill_id)?
+    } else {
+        prepare_skill_out_dir(&app, &skill_id)?
+    };
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     {
@@ -639,9 +834,86 @@ pub fn start_recording_session(
             return;
         }
 
-        let timeline = render_interleaved_timeline(&prepass.steps, &speech);
         let mut skill = prepass.to_skill_package(&skill_id, &display_name, &created_at);
         attach_speech_to_skill(&mut skill, &prepass, &speech);
+        skill.ensure_workflow();
+
+        if let Some(bt) = &branch_target {
+            if skill.steps.is_empty() {
+                let _ = fs::remove_dir_all(&out_dir);
+                {
+                    let st = app_bg.state::<DesktopState>();
+                    let mut guard = st.recorder_stop.lock().unwrap_or_else(|p| p.into_inner());
+                    *guard = None;
+                }
+                hide_hud_and_restore_main(&app_bg);
+                let _ = app_bg.emit(
+                    "pts-record-event",
+                    RecordEventPayload {
+                        phase: "stopped".into(),
+                        step_count: 0,
+                        elapsed_ms: start.elapsed().as_millis() as u64,
+                        last_label: "未插录新步骤".into(),
+                        skill_dir: Some(bt.parent_skill_dir.clone()),
+                        message: Some("局部插录未捕获有效界面动作，原画布未改动".into()),
+                        voice_active,
+                        voice_rms: 0.0,
+                        voice_speaking: false,
+                        speech_segments: 0,
+                    },
+                );
+                return;
+            }
+            let splice_res = splice_recorded_branch_into_parent(bt, &out_dir, &skill);
+            let _ = fs::remove_dir_all(&out_dir);
+            {
+                let st = app_bg.state::<DesktopState>();
+                let mut guard = st.recorder_stop.lock().unwrap_or_else(|p| p.into_inner());
+                *guard = None;
+            }
+            hide_hud_and_restore_main(&app_bg);
+            match splice_res {
+                Ok((count, parent_dir_str)) => {
+                    let _ = app_bg.emit(
+                        "pts-record-event",
+                        RecordEventPayload {
+                            phase: "stopped".into(),
+                            step_count: count,
+                            elapsed_ms: start.elapsed().as_millis() as u64,
+                            last_label: format!("已局部插录 {count} 步"),
+                            skill_dir: Some(parent_dir_str),
+                            message: Some(format!(
+                                "局部插录完成：新增 {count} 个步骤节点并已自动接入目标分支"
+                            )),
+                            voice_active,
+                            voice_rms: 0.0,
+                            voice_speaking: false,
+                            speech_segments: 0,
+                        },
+                    );
+                }
+                Err(err_msg) => {
+                    let _ = app_bg.emit(
+                        "pts-record-event",
+                        RecordEventPayload {
+                            phase: "error".into(),
+                            step_count: 0,
+                            elapsed_ms: start.elapsed().as_millis() as u64,
+                            last_label: "插录写入失败".into(),
+                            skill_dir: Some(bt.parent_skill_dir.clone()),
+                            message: Some(err_msg),
+                            voice_active,
+                            voice_rms: 0.0,
+                            voice_speaking: false,
+                            speech_segments: 0,
+                        },
+                    );
+                }
+            }
+            return;
+        }
+
+        let timeline = render_interleaved_timeline(&prepass.steps, &speech);
         let markdown = render_skill_markdown(&skill);
         let session = ProbeSession {
             created_at_iso: created_at,

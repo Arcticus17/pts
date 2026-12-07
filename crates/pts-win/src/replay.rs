@@ -6,8 +6,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use pts_core::{
-    AppMatch, MIN_TEMPLATE_STDDEV, MouseButton, PtsError, RelRect, SkillStep, UiaLocator,
-    find_template,
+    AppMatch, LocatorBundle, MIN_TEMPLATE_STDDEV, MouseButton, PtsError, RelRect, SkillStep,
+    UiCheckKind, UiaLocator, find_template,
 };
 use serde::Deserialize;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
@@ -666,11 +666,38 @@ pub fn execute_click(
         },
     };
 
-    let inputs = [move_input, down_input, up_input];
-    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-    if sent != inputs.len() as u32 {
-        return Err(format_send_input_failure("SendInput(click)", sent, inputs.len()));
+    let inputs = [move_input];
+    let sent_move = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent_move != 1 {
+        return Err(format_send_input_failure(
+            "SendInput(mouse move)",
+            sent_move,
+            1,
+        ));
     }
+    thread::sleep(Duration::from_millis(20));
+
+    let down_arr = [down_input];
+    let sent_down = unsafe { SendInput(&down_arr, std::mem::size_of::<INPUT>() as i32) };
+    if sent_down != 1 {
+        return Err(format_send_input_failure(
+            "SendInput(mouse down)",
+            sent_down,
+            1,
+        ));
+    }
+    thread::sleep(Duration::from_millis(32));
+
+    let up_arr = [up_input];
+    let sent_up = unsafe { SendInput(&up_arr, std::mem::size_of::<INPUT>() as i32) };
+    if sent_up != 1 {
+        return Err(format_send_input_failure(
+            "SendInput(mouse up)",
+            sent_up,
+            1,
+        ));
+    }
+    thread::sleep(Duration::from_millis(45));
     Ok(())
 }
 
@@ -801,6 +828,18 @@ fn paste_text_via_clipboard(
     paste_res
 }
 
+/// Delivers `text` via temporary Windows clipboard backup, `Ctrl+V` hardware scan-code paste,
+/// and clipboard restore. Useful as fallback when an input control ignores `KEYEVENTF_UNICODE`.
+pub fn paste_text_via_clipboard_ctrl_v(text: &str, abort: &AtomicBool) -> Result<(), PtsError> {
+    if abort.load(Ordering::SeqCst) {
+        return Err(PtsError::AbortedByUser("急停已触发，跳过粘贴输入".into()));
+    }
+    if text.is_empty() {
+        return Ok(());
+    }
+    paste_text_via_clipboard(text, &["Ctrl", "V"], abort)
+}
+
 /// Types arbitrary Unicode text (Chinese, English, symbols) into the foreground window.
 ///
 /// Automatically detects GPU / raw-input terminal emulators (WezTerm, Windows Terminal,
@@ -826,86 +865,55 @@ pub fn execute_type_text(text: &str, abort: &AtomicBool) -> Result<(), PtsError>
         }
     }
 
-    if pace_search_box {
-        // Pace characters into `SearchHost.exe` (`SearchTextBox` + hosted WebView2) so incremental
-        // search never swallows the first character while opening.
-        for unit in text.encode_utf16() {
-            if abort.load(Ordering::SeqCst) {
-                return Err(PtsError::AbortedByUser("急停已触发，跳过输入".into()));
-            }
-            let pair = [
-                INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: VIRTUAL_KEY(0),
-                            wScan: unit,
-                            dwFlags: KEYEVENTF_UNICODE,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                },
-                INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: VIRTUAL_KEY(0),
-                            wScan: unit,
-                            dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                },
-            ];
-            let sent = unsafe { SendInput(&pair, std::mem::size_of::<INPUT>() as i32) };
-            if sent != pair.len() as u32 {
-                return Err(format_send_input_failure(
-                    "SendInput(unicode)",
-                    sent,
-                    pair.len(),
-                ));
-            }
-            thread::sleep(Duration::from_millis(18));
-        }
-        return Ok(());
-    }
+    let char_delay_ms = if pace_search_box {
+        18
+    } else if text.encode_utf16().count() <= 60 {
+        12
+    } else {
+        4
+    };
 
-    let mut inputs: Vec<INPUT> = Vec::with_capacity(text.len() * 2);
+    // Pace UTF-16 pairs per character so Chromium (`OmniboxViewViews` / WebView2) and TSF IMEs
+    // process focus & `WM_CHAR` cleanly instead of dropping a single 0ms burst.
     for unit in text.encode_utf16() {
-        inputs.push(INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(0),
-                    wScan: unit,
-                    dwFlags: KEYEVENTF_UNICODE,
-                    time: 0,
-                    dwExtraInfo: 0,
+        if abort.load(Ordering::SeqCst) {
+            return Err(PtsError::AbortedByUser("急停已触发，跳过输入".into()));
+        }
+        let pair = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: unit,
+                        dwFlags: KEYEVENTF_UNICODE,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
                 },
             },
-        });
-        inputs.push(INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(0),
-                    wScan: unit,
-                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                    time: 0,
-                    dwExtraInfo: 0,
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: unit,
+                        dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
                 },
             },
-        });
-    }
-    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-    if sent != inputs.len() as u32 {
-        return Err(format_send_input_failure(
-            "SendInput(unicode)",
-            sent,
-            inputs.len(),
-        ));
+        ];
+        let sent = unsafe { SendInput(&pair, std::mem::size_of::<INPUT>() as i32) };
+        if sent != pair.len() as u32 {
+            return Err(format_send_input_failure(
+                "SendInput(unicode)",
+                sent,
+                pair.len(),
+            ));
+        }
+        thread::sleep(Duration::from_millis(char_delay_ms));
     }
     Ok(())
 }
@@ -1028,4 +1036,127 @@ pub fn execute_hotkey(keys: &[String], abort: &AtomicBool) -> Result<(), PtsErro
         ));
     }
     Ok(())
+}
+
+/// Safely reads plain Unicode text from the Windows clipboard.
+pub fn read_clipboard_text() -> Option<String> {
+    if !open_clipboard_with_retry() {
+        return None;
+    }
+    let text = read_clipboard_unicode_text();
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    text
+}
+
+/// Reads text/value from a UIA element matching `locator` (falls back to focused input if no UIA spec).
+pub fn read_uia_locator_text(
+    uia: &UiaWorker,
+    locator: Option<&LocatorBundle>,
+) -> Result<String, PtsError> {
+    if let Some(bundle) = locator {
+        let win = find_window_by_app(&bundle.app).ok_or_else(|| {
+            PtsError::LocatorNotFound(format!("未找到目标窗口: {}", bundle.app.process))
+        })?;
+        if let Some(uia_loc) = &bundle.uia {
+            if let Some(txt) =
+                uia.read_target_text(win.hwnd, uia_loc, &bundle.visual.rel_rect, &win.rect)?
+            {
+                return Ok(txt);
+            }
+        }
+    }
+    if let Some((txt, is_pw)) = uia.focused_input_value() {
+        if is_pw {
+            return Err(PtsError::InvalidArgument("密码输入框受隐私保护，禁止提取文本".into()));
+        }
+        return Ok(txt);
+    }
+    Err(PtsError::LocatorNotFound("未能读取到目标 UIA 控件文本".into()))
+}
+
+/// Runs Windows WinRT offline OCR on either the specified `locator` region or current foreground window.
+pub fn read_ocr_locator_text(locator: Option<&LocatorBundle>) -> Result<String, PtsError> {
+    let win = if let Some(bundle) = locator {
+        find_window_by_app(&bundle.app).ok_or_else(|| {
+            PtsError::LocatorNotFound(format!("未找到目标窗口: {}", bundle.app.process))
+        })?
+    } else {
+        foreground_window()
+            .ok_or_else(|| PtsError::LocatorNotFound("当前无可用前台窗口用于 OCR 读屏".into()))?
+    };
+    let target_rect = match locator {
+        Some(b) => {
+            let r = b.visual.rel_rect.to_rect_in(&win.rect);
+            if r.width >= 12 && r.height >= 12 {
+                r
+            } else {
+                win.rect
+            }
+        }
+        None => win.rect,
+    };
+    let frame = capture_rect(target_rect)?;
+    let boxes = recognize_frame_ocr(&frame)?;
+    let lines: Vec<String> = boxes
+        .into_iter()
+        .filter(|b| b.is_line)
+        .map(|b| crate::ocr::normalize_ocr_text(&b.text))
+        .filter(|s| !s.is_empty())
+        .collect();
+    Ok(lines.join("\n"))
+}
+
+/// Evaluates a zero-token live UI condition (`WindowExists`, `UiaExists`, `OcrContains`).
+pub fn check_ui_condition(
+    uia: &UiaWorker,
+    check: UiCheckKind,
+    app: Option<&AppMatch>,
+    uia_loc: Option<&UiaLocator>,
+    text: &str,
+) -> bool {
+    match check {
+        UiCheckKind::WindowExists => app.is_some_and(|a| find_window_by_app(a).is_some()),
+        UiCheckKind::UiaExists => {
+            let Some(a) = app else {
+                return false;
+            };
+            let Some(win) = find_window_by_app(a) else {
+                return false;
+            };
+            let Some(loc) = uia_loc else {
+                return false;
+            };
+            let full_rel = RelRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            };
+            uia.find_target(win.hwnd, loc, &full_rel, &win.rect)
+                .ok()
+                .flatten()
+                .is_some()
+        }
+        UiCheckKind::OcrContains => {
+            let needle = crate::ocr::normalize_ocr_text(text);
+            if needle.is_empty() {
+                return false;
+            }
+            let win = app
+                .and_then(find_window_by_app)
+                .or_else(foreground_window);
+            let Some(win) = win else {
+                return false;
+            };
+            let Ok(frame) = capture_rect(win.rect) else {
+                return false;
+            };
+            let Ok(boxes) = recognize_frame_ocr(&frame) else {
+                return false;
+            };
+            find_ocr_target(&boxes, text, win.rect.center(), win.rect).is_some()
+        }
+    }
 }

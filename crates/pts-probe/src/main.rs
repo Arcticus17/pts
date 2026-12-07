@@ -862,7 +862,7 @@ fn run_replay(
                         .map_err(|e| format!("type_text failed: {e}"))?;
                 }
             }
-            StepAction::Hotkey { keys } => {
+            StepAction::Hotkey { keys, .. } => {
                 println!("  [{}] Hotkey | keys={}", step.id, keys.join("+"));
                 if !dry_run {
                     if let SafetyLevel::ConfirmBefore { reason } = &step.safety {

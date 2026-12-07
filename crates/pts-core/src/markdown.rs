@@ -1,4 +1,5 @@
 use crate::skill::{MouseButton, SafetyLevel, SkillPackage, StepAction};
+use crate::workflow::NodeKind;
 
 fn format_action(action: &StepAction) -> String {
     match action {
@@ -13,7 +14,7 @@ fn format_action(action: &StepAction) -> String {
             MouseButton::Middle => "中键双击".to_string(),
         },
         StepAction::TypeText { text } => format!("输入文本 `{text}`"),
-        StepAction::Hotkey { keys } => format!("快捷键 `{}`", keys.join("+")),
+        StepAction::Hotkey { keys, .. } => format!("快捷键 `{}`", keys.join("+")),
         StepAction::Scroll { delta_y } => format!("垂直滚动 `{delta_y}`"),
         StepAction::ExtractValue { target, save_as } => {
             format!("读取「{target}」并保存为 `{{{{{save_as}}}}}`")
@@ -81,6 +82,51 @@ pub fn render_skill_markdown(pkg: &SkillPackage) -> String {
             if let Some(ctx) = locator.visual.context_path.as_deref() {
                 out.push_str(&format!("\n   ![{}]({})\n", step.id, ctx));
             }
+        }
+        out.push('\n');
+    }
+
+    if let Some(wf) = &pkg.workflow {
+        let logic_nodes: Vec<_> = wf
+            .nodes
+            .iter()
+            .filter(|n| {
+                !matches!(
+                    n.kind,
+                    NodeKind::Start { .. } | NodeKind::End { .. } | NodeKind::UiAction { .. }
+                )
+            })
+            .collect();
+        if !logic_nodes.is_empty() {
+            out.push_str("## 工作流编排节点 (Workflow Nodes)\n\n");
+            for node in logic_nodes {
+                let kind_tag = match &node.kind {
+                    NodeKind::Extract { save_as, .. } => format!("数据提取 → `{{{{{save_as}}}}}`"),
+                    NodeKind::Transform { save_as, .. } => format!("变量变换 → `{{{{{save_as}}}}}`"),
+                    NodeKind::Condition { branches } => format!("条件分支（{} 路）", branches.len()),
+                    NodeKind::Loop { .. } => "循环容器".to_string(),
+                    NodeKind::Llm { .. } => "AI 智能处理".to_string(),
+                    NodeKind::HumanGate { .. } => "人工介入".to_string(),
+                    NodeKind::SubSkill { skill_id, .. } => format!("调用子 Skill `{skill_id}`"),
+                    NodeKind::Comment { note } => {
+                        if note.trim().is_empty() {
+                            "画布注释".to_string()
+                        } else {
+                            format!("注释说明：{}", note.trim())
+                        }
+                    }
+                    _ => "节点".to_string(),
+                };
+                out.push_str(&format!("- `{}` **{}** · {kind_tag}\n", node.id, node.label));
+            }
+            out.push('\n');
+        }
+    }
+
+    if !pkg.outputs.is_empty() {
+        out.push_str("## 工作流输出 (Outputs)\n\n");
+        for o in &pkg.outputs {
+            out.push_str(&format!("- `{}` ({}) ← `{}`\n", o.key, o.label, o.value_expr));
         }
         out.push('\n');
     }

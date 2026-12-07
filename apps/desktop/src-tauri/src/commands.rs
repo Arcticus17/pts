@@ -1,12 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use pts_asr::{
     AsrEngineStatus, InstallMirror, InstallOutcome, InstallProgress, MicDeviceInfo, MicTestResult,
@@ -14,21 +14,26 @@ use pts_asr::{
     install_sensevoice_bundle, list_mic_devices as asr_list_mic_devices, retranscribe_audio_dir,
     run_mic_probe,
 };
-use pts_compiler::{WinHttpTransport, base64_encode, compile_with_llm};
+use pts_compiler::{
+    LocatorPatch, WinHttpTransport, base64_encode, compile_workflow_incremental,
+};
 use pts_core::{
-    PrepassConfig, ProbeSession, RawEvent, RedactOptions, SkillPackage, attach_speech_to_skill,
-    render_interleaved_timeline, render_skill_markdown, run_prepass,
+    LocatorBundle, NodeKind, NodePosition, PrepassConfig, PrivacyPolicy, ProbeSession, RawEvent,
+    RedactOptions, SkillPackage, WORKFLOW_SCHEMA_VERSION, WorkflowEdge, WorkflowGraph,
+    WorkflowNode, WorkflowOutput, WorkflowVarDef, WorkflowVarType, attach_speech_to_skill,
+    render_interleaved_timeline, render_skill_markdown, run_prepass, validate_workflow_dag,
 };
 use pts_win::{
     ExportReport, HotkeyBindResult, ImportReport, export_skill_bundle, import_skill_bundle,
     pick_open_skill_dialog, pick_save_skill_dialog,
 };
 use serde::Serialize;
+use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::recorder::start_recording_session;
+use crate::recorder::{BranchInsertTarget, start_recording_session};
 use crate::replayer::start_replay_session;
-use crate::state::{DesktopState, LlmSettings, SkillSummary};
+use crate::state::{DesktopState, HumanGateResponse, LlmSettings, SkillSummary};
 use crate::tray::{
     hide_launcher_window, open_main_and_select, show_launcher_window, sync_global_hotkeys,
 };
@@ -91,11 +96,18 @@ pub fn list_skills(app: AppHandle, state: State<DesktopState>) -> Vec<SkillSumma
 pub fn load_skill(skill_dir: String) -> Result<SkillPackage, String> {
     let raw = fs::read_to_string(PathBuf::from(&skill_dir).join("skill.json"))
         .map_err(|e| format!("读取 skill.json 失败: {e}"))?;
-    serde_json::from_str(&raw).map_err(|e| format!("解析 skill.json 失败: {e}"))
+    let mut pkg: SkillPackage =
+        serde_json::from_str(&raw).map_err(|e| format!("解析 skill.json 失败: {e}"))?;
+    pkg.ensure_workflow();
+    Ok(pkg)
 }
 
 #[tauri::command]
-pub fn save_skill(skill_dir: String, pkg: SkillPackage) -> Result<String, String> {
+pub fn save_skill(skill_dir: String, mut pkg: SkillPackage) -> Result<String, String> {
+    if let Some(wf) = &pkg.workflow {
+        validate_workflow_dag(wf).map_err(|e| e.to_string())?;
+    }
+    pkg.sync_from_workflow();
     let dir = PathBuf::from(&skill_dir);
     let json = serde_json::to_string_pretty(&pkg).map_err(|e| e.to_string())?;
     let markdown = render_skill_markdown(&pkg);
@@ -105,19 +117,130 @@ pub fn save_skill(skill_dir: String, pkg: SkillPackage) -> Result<String, String
 }
 
 #[tauri::command]
+pub fn create_blank_workflow(
+    state: State<DesktopState>,
+    name: Option<String>,
+) -> Result<String, String> {
+    let skills_root = state.active_skills_dir();
+    fs::create_dir_all(&skills_root).map_err(|e| format!("创建技能目录失败: {e}"))?;
+
+    let id = format!("wf-{}", crate::state::timestamp_skill_id());
+    let dir = skills_root.join(&id);
+    fs::create_dir_all(&dir).map_err(|e| format!("创建工作流目录失败: {e}"))?;
+
+    let display_name = name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "未命名工作流".into());
+    let pkg = SkillPackage {
+        schema_version: WORKFLOW_SCHEMA_VERSION,
+        id: id.clone(),
+        name: display_name,
+        description: "在画布上自由编排桌面操作、屏幕读取与条件分支。".into(),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        steps: Vec::new(),
+        workflow: Some(WorkflowGraph::new_blank()),
+        privacy: PrivacyPolicy::default(),
+    };
+    let json = serde_json::to_string_pretty(&pkg).map_err(|e| e.to_string())?;
+    let md = render_skill_markdown(&pkg);
+    fs::write(dir.join("skill.json"), json).map_err(|e| e.to_string())?;
+    fs::write(dir.join("SKILL.md"), md).map_err(|e| e.to_string())?;
+    Ok(dir.to_string_lossy().into_owned())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PatchSummary {
+    pub step_id: String,
+    pub healed_at_iso: String,
+    pub reason: String,
+    pub new_process: Option<String>,
+    pub new_title: Option<String>,
+}
+
+#[tauri::command]
+pub fn get_skill_patches(skill_dir: String) -> HashMap<String, PatchSummary> {
+    let mut map = HashMap::new();
+    let patches_dir = PathBuf::from(&skill_dir).join("patches");
+    let Ok(entries) = fs::read_dir(&patches_dir) else {
+        return map;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        if let Ok(patch) = serde_json::from_str::<LocatorPatch>(&raw) {
+            let new_process = patch.new_app.as_ref().map(|a| a.process.clone());
+            let new_title = patch.new_app.as_ref().and_then(|a| a.title_pattern.clone());
+            map.insert(
+                patch.step_id.clone(),
+                PatchSummary {
+                    step_id: patch.step_id,
+                    healed_at_iso: patch.healed_at_iso,
+                    reason: patch.reason,
+                    new_process,
+                    new_title,
+                },
+            );
+        }
+    }
+    map
+}
+
+#[tauri::command]
+pub fn clear_step_patch(skill_dir: String, step_id: String) -> Result<(), String> {
+    if step_id.contains("..") || step_id.contains('/') || step_id.contains('\\') {
+        return Err("非法 step_id".into());
+    }
+    let patches_dir = PathBuf::from(&skill_dir).join("patches");
+    let json_path = patches_dir.join(format!("{step_id}.json"));
+    let crop_path = patches_dir.join(format!("{step_id}-crop.png"));
+    if json_path.is_file() {
+        fs::remove_file(&json_path).map_err(|e| format!("清除补丁失败: {e}"))?;
+    }
+    if crop_path.is_file() {
+        let _ = fs::remove_file(&crop_path);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn validate_workflow_graph(graph: WorkflowGraph) -> Result<Vec<String>, String> {
+    validate_workflow_dag(&graph).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn delete_skill(state: State<DesktopState>, skill_dir: String) -> Result<String, String> {
     let dir = PathBuf::from(&skill_dir);
     if !dir.join("skill.json").is_file() {
         return Err("无效的 Skill 目录".into());
     }
     match fs::remove_dir_all(&dir) {
-        Ok(()) => Ok("已彻底删除该 Skill".into()),
+        Ok(()) => {
+            let _ = state.set_skill_archived(&skill_dir, false);
+            Ok("已彻底删除该 Skill".into())
+        }
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             state.hide_skill(&skill_dir)?;
+            let _ = state.set_skill_archived(&skill_dir, false);
             Ok("该旧技能目录受系统权限保护，已从技能库列表中隐藏移除".into())
         }
         Err(e) => Err(format!("删除 Skill 失败: {e}")),
     }
+}
+
+#[tauri::command]
+pub fn set_skill_archived(
+    state: State<DesktopState>,
+    skill_dir: String,
+    archived: bool,
+) -> Result<(), String> {
+    state.set_skill_archived(&skill_dir, archived)
 }
 
 #[tauri::command]
@@ -135,8 +258,9 @@ pub fn start_recording(
     app: AppHandle,
     skill_name: Option<String>,
     enable_voice: Option<bool>,
+    branch_target: Option<BranchInsertTarget>,
 ) -> Result<String, String> {
-    start_recording_session(app, skill_name, enable_voice)
+    start_recording_session(app, skill_name, enable_voice, branch_target)
 }
 
 #[tauri::command]
@@ -195,32 +319,45 @@ pub async fn compile_skill(
     let asr_cfg = state.resolved_asr_config();
     tauri::async_runtime::spawn_blocking(move || {
         let dir = PathBuf::from(&skill_dir);
-        let raw = fs::read_to_string(dir.join("session.json"))
-            .map_err(|e| format!("缺少 session.json，无法编译: {e}"))?;
-        let mut session: ProbeSession = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let skill_path = dir.join("skill.json");
+        let existing_pkg: Option<SkillPackage> = fs::read_to_string(&skill_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
 
-        let raw_stream: Vec<RawEvent> = if !session.raw_stream.is_empty() {
-            session.raw_stream.clone()
-        } else {
-            session.events.iter().cloned().map(RawEvent::Click).collect()
-        };
-        let prepass = run_prepass(&raw_stream, &PrepassConfig::default());
+        let session_path = dir.join("session.json");
+        let (prepass_opt, speech, created_at_iso) = if session_path.is_file() {
+            let raw = fs::read_to_string(&session_path)
+                .map_err(|e| format!("无法读取 session.json: {e}"))?;
+            let mut session: ProbeSession =
+                serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            let raw_stream: Vec<RawEvent> = if !session.raw_stream.is_empty() {
+                session.raw_stream.clone()
+            } else {
+                session.events.iter().cloned().map(RawEvent::Click).collect()
+            };
+            let prepass = run_prepass(&raw_stream, &PrepassConfig::default());
 
-        // If audio clips were recorded before SenseVoice was installed and an ASR engine is
-        // now ready, batch-transcribe them automatically before 1-shot LLM compilation.
-        let audio_dir = dir.join("assets").join("audio");
-        if session.speech.is_empty() && count_recorded_audio_segments(&audio_dir) > 0 {
-            if let Ok(report) = retranscribe_audio_dir(&audio_dir, &asr_cfg) {
-                if !report.speech.is_empty() {
-                    session.speech = report.speech;
-                    if let Ok(updated_json) = serde_json::to_string_pretty(&session) {
-                        let _ = fs::write(dir.join("session.json"), updated_json);
+            // If audio clips were recorded before SenseVoice was installed and an ASR engine is
+            // now ready, batch-transcribe them automatically before 1-shot LLM compilation.
+            let audio_dir = dir.join("assets").join("audio");
+            if session.speech.is_empty() && count_recorded_audio_segments(&audio_dir) > 0 {
+                if let Ok(report) = retranscribe_audio_dir(&audio_dir, &asr_cfg) {
+                    if !report.speech.is_empty() {
+                        session.speech = report.speech;
+                        if let Ok(updated_json) = serde_json::to_string_pretty(&session) {
+                            let _ = fs::write(&session_path, updated_json);
+                        }
+                        let timeline = render_interleaved_timeline(&prepass.steps, &session.speech);
+                        let _ = fs::write(dir.join("timeline.txt"), timeline);
                     }
-                    let timeline = render_interleaved_timeline(&prepass.steps, &session.speech);
-                    let _ = fs::write(dir.join("timeline.txt"), timeline);
                 }
             }
-        }
+            (Some(prepass), session.speech, session.created_at_iso)
+        } else if existing_pkg.is_some() {
+            (None, Vec::new(), crate::state::utc_iso_now())
+        } else {
+            return Err("缺少 session.json 或 skill.json，无法编译".into());
+        };
 
         let skill_id = dir
             .file_name()
@@ -228,17 +365,18 @@ pub async fn compile_skill(
             .unwrap_or("compiled-skill");
 
         let transport = WinHttpTransport;
-        let compiled = compile_with_llm(
+        let mut compiled = compile_workflow_incremental(
             &transport,
             &cfg,
             skill_id,
-            &prepass,
-            &session.speech,
-            &session.created_at_iso,
+            existing_pkg.as_ref(),
+            prepass_opt.as_ref(),
+            &speech,
+            &created_at_iso,
         )
         .map_err(|e| e.to_string())?;
+        compiled.ensure_workflow();
 
-        let skill_path = dir.join("skill.json");
         let backup = dir.join("skill.draft.json");
         if skill_path.is_file() && !backup.is_file() {
             let _ = fs::copy(&skill_path, &backup);
@@ -263,8 +401,18 @@ pub fn start_replay(
     dry_run: bool,
     heal: bool,
     vars: HashMap<String, String>,
+    start_node_id: Option<String>,
+    single_node_only: Option<bool>,
 ) -> Result<(), String> {
-    start_replay_session(app, skill_dir, dry_run, heal, vars)
+    start_replay_session(
+        app,
+        skill_dir,
+        dry_run,
+        heal,
+        vars,
+        start_node_id,
+        single_node_only.unwrap_or(false),
+    )
 }
 
 #[tauri::command]
@@ -287,6 +435,22 @@ pub fn respond_teach(state: State<DesktopState>, action: String) -> Result<(), S
         .unwrap_or_else(|p| p.into_inner());
     if let Some(tx) = guard.take() {
         let _ = tx.send(action);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn respond_human_gate(
+    state: State<DesktopState>,
+    approved: bool,
+    values: HashMap<String, Value>,
+) -> Result<(), String> {
+    let mut guard = state
+        .pending_human_gate
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(tx) = guard.take() {
+        let _ = tx.send(HumanGateResponse { approved, values });
     }
     Ok(())
 }
@@ -317,6 +481,18 @@ pub fn abort_replay(state: State<DesktopState>) -> Result<(), String> {
             let _ = tx.send("abort".into());
         }
     }
+    {
+        let mut guard = state
+            .pending_human_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(tx) = guard.take() {
+            let _ = tx.send(HumanGateResponse {
+                approved: false,
+                values: HashMap::new(),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -334,6 +510,9 @@ pub fn save_llm_settings(
     let prev = state.load_settings();
     if settings.hidden_skills.is_empty() && !prev.hidden_skills.is_empty() {
         settings.hidden_skills = prev.hidden_skills;
+    }
+    if settings.archived_skills.is_empty() && !prev.archived_skills.is_empty() {
+        settings.archived_skills = prev.archived_skills;
     }
     settings.initial_admin_prompted =
         prev.initial_admin_prompted || settings.initial_admin_prompted;
@@ -863,4 +1042,360 @@ pub async fn test_mcp_server(state: State<'_, DesktopState>) -> Result<McpProbeR
     })
     .await
     .map_err(|e| format!("MCP 自检线程异常: {e}"))?
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExtractSubskillResult {
+    pub child_dir: String,
+    pub child_id: String,
+    pub child_name: String,
+    pub inputs: Vec<WorkflowVarDef>,
+    pub outputs: Vec<WorkflowOutput>,
+}
+
+fn copy_locator_assets(parent_dir: &Path, child_dir: &Path, locator: Option<&LocatorBundle>) {
+    let Some(loc) = locator else {
+        return;
+    };
+    for rel_opt in [&loc.visual.crop_path, &loc.visual.context_path] {
+        if let Some(rel) = rel_opt {
+            let clean = rel.trim();
+            if clean.is_empty() {
+                continue;
+            }
+            let src = parent_dir.join(clean);
+            let dst = child_dir.join(clean);
+            if src.is_file() {
+                if let Some(parent) = dst.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::copy(&src, &dst);
+            }
+        }
+    }
+}
+
+fn collect_mustache_roots(text: &str, out: &mut Vec<String>) {
+    let mut rest = text;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            break;
+        };
+        let inner = after[..end].trim();
+        if !inner.is_empty() {
+            let root = inner.split('.').next().unwrap_or(inner).trim();
+            if !root.is_empty() && !out.iter().any(|x| x == root) {
+                out.push(root.to_string());
+            }
+        }
+        rest = &after[end + 2..];
+    }
+}
+
+fn collect_produced_vars(node: &WorkflowNode, out: &mut Vec<String>) {
+    let mut push = |name: &str| {
+        let clean = name.trim();
+        if !clean.is_empty() && !out.iter().any(|x| x == clean) {
+            out.push(clean.to_string());
+        }
+    };
+    match &node.kind {
+        NodeKind::Extract { save_as, .. } => push(save_as),
+        NodeKind::Transform { save_as, .. } => push(save_as),
+        NodeKind::Condition { .. } => {}
+        NodeKind::Loop {
+            item_var,
+            index_var,
+            save_as,
+            ..
+        } => {
+            push(item_var);
+            push(index_var);
+            if let Some(s) = save_as {
+                push(s);
+            }
+        }
+        NodeKind::Llm { output_vars, .. } => {
+            for v in output_vars {
+                push(v);
+            }
+        }
+        NodeKind::HumanGate { input_fields, .. } => {
+            for f in input_fields {
+                push(&f.key);
+            }
+        }
+        NodeKind::SubSkill { output_prefix, .. } => {
+            if !output_prefix.trim().is_empty() {
+                push(output_prefix);
+            }
+        }
+        NodeKind::Start { .. }
+        | NodeKind::End { .. }
+        | NodeKind::UiAction { .. }
+        | NodeKind::Comment { .. } => {}
+    }
+}
+
+#[tauri::command]
+pub fn extract_subskill(
+    state: State<DesktopState>,
+    parent_skill_dir: String,
+    name: String,
+    node_ids: Vec<String>,
+    graph: WorkflowGraph,
+) -> Result<ExtractSubskillResult, String> {
+    let mut selected_ids: HashSet<String> = HashSet::new();
+    for nid in &node_ids {
+        if let Some(node) = graph.nodes.iter().find(|n| &n.id == nid) {
+            if !matches!(node.kind, NodeKind::Start { .. } | NodeKind::End { .. }) {
+                selected_ids.insert(node.id.clone());
+            }
+        }
+    }
+    // Expand any selected Loop container to include its inner children automatically.
+    let mut added_children = true;
+    while added_children {
+        added_children = false;
+        for node in &graph.nodes {
+            if let Some(parent_id) = &node.parent_loop_id {
+                if selected_ids.contains(parent_id) && !selected_ids.contains(&node.id) {
+                    if !matches!(node.kind, NodeKind::Start { .. } | NodeKind::End { .. }) {
+                        selected_ids.insert(node.id.clone());
+                        added_children = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if selected_ids.is_empty() {
+        return Err("请至少选择一个非 Start / End 节点用于抽离为子技能".into());
+    }
+
+    let parent_inputs: Vec<WorkflowVarDef> = graph
+        .nodes
+        .iter()
+        .find_map(|n| match &n.kind {
+            NodeKind::Start { inputs } => Some(inputs.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let mut selected_nodes: Vec<WorkflowNode> = graph
+        .nodes
+        .iter()
+        .filter(|n| selected_ids.contains(&n.id))
+        .cloned()
+        .collect();
+
+    for node in &mut selected_nodes {
+        node.group_id = None;
+        if let Some(pid) = &node.parent_loop_id {
+            if !selected_ids.contains(pid) {
+                node.parent_loop_id = None;
+            }
+        }
+    }
+
+    let mut produced_vars = Vec::new();
+    let mut top_level_outputs = Vec::new();
+    for node in &selected_nodes {
+        collect_produced_vars(node, &mut produced_vars);
+        if node.parent_loop_id.is_none() {
+            collect_produced_vars(node, &mut top_level_outputs);
+        }
+    }
+
+    let serialized = serde_json::to_string(&selected_nodes).unwrap_or_default();
+    let mut referenced_roots = Vec::new();
+    collect_mustache_roots(&serialized, &mut referenced_roots);
+
+    let child_inputs: Vec<WorkflowVarDef> = referenced_roots
+        .into_iter()
+        .filter(|root| {
+            root != "loop"
+                && root != "sys"
+                && !selected_ids.contains(root)
+                && !produced_vars.iter().any(|p| p == root)
+        })
+        .map(|root| {
+            parent_inputs
+                .iter()
+                .find(|inp| inp.key == root)
+                .cloned()
+                .unwrap_or_else(|| WorkflowVarDef {
+                    key: root.clone(),
+                    label: root,
+                    var_type: WorkflowVarType::String,
+                    example: None,
+                    default_value: None,
+                    required: true,
+                })
+        })
+        .collect();
+
+    let child_outputs: Vec<WorkflowOutput> = top_level_outputs
+        .into_iter()
+        .map(|var_name| WorkflowOutput {
+            key: var_name.clone(),
+            label: var_name.clone(),
+            value_expr: format!("{{{{{var_name}}}}}"),
+        })
+        .collect();
+
+    let min_x = selected_nodes
+        .iter()
+        .map(|n| n.position.x)
+        .fold(f64::INFINITY, f64::min);
+    let max_x = selected_nodes
+        .iter()
+        .map(|n| n.position.x)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_y = selected_nodes
+        .iter()
+        .map(|n| n.position.y)
+        .fold(f64::INFINITY, f64::min);
+
+    let start_node = WorkflowNode {
+        id: "start".into(),
+        label: "开始".into(),
+        position: NodePosition {
+            x: (min_x - 320.0).max(40.0),
+            y: min_y.max(120.0),
+        },
+        group_id: None,
+        parent_loop_id: None,
+        compiled: true,
+        error_policy: Default::default(),
+        kind: NodeKind::Start {
+            inputs: child_inputs.clone(),
+        },
+    };
+    let end_node = WorkflowNode {
+        id: "end".into(),
+        label: "结束输出".into(),
+        position: NodePosition {
+            x: max_x + 360.0,
+            y: min_y.max(120.0),
+        },
+        group_id: None,
+        parent_loop_id: None,
+        compiled: true,
+        error_policy: Default::default(),
+        kind: NodeKind::End {
+            outputs: child_outputs.clone(),
+        },
+    };
+
+    let mut child_edges: Vec<WorkflowEdge> = graph
+        .edges
+        .iter()
+        .filter(|e| selected_ids.contains(&e.source) && selected_ids.contains(&e.target))
+        .cloned()
+        .collect();
+
+    let top_selected_ids: Vec<String> = selected_nodes
+        .iter()
+        .filter(|n| n.parent_loop_id.is_none() && !matches!(n.kind, NodeKind::Comment { .. }))
+        .map(|n| n.id.clone())
+        .collect();
+
+    for (idx, nid) in top_selected_ids.iter().enumerate() {
+        let has_in = child_edges
+            .iter()
+            .any(|e| &e.target == nid && selected_ids.contains(&e.source));
+        if !has_in {
+            child_edges.push(WorkflowEdge {
+                id: format!("e-sub-in-{idx}"),
+                source: "start".into(),
+                source_handle: "out".into(),
+                target: nid.clone(),
+                target_handle: "in".into(),
+            });
+        }
+        let has_out = child_edges
+            .iter()
+            .any(|e| &e.source == nid && selected_ids.contains(&e.target));
+        if !has_out {
+            child_edges.push(WorkflowEdge {
+                id: format!("e-sub-out-{idx}"),
+                source: nid.clone(),
+                source_handle: "out".into(),
+                target: "end".into(),
+                target_handle: "in".into(),
+            });
+        }
+    }
+
+    let mut all_nodes = Vec::with_capacity(selected_nodes.len() + 2);
+    all_nodes.push(start_node);
+    all_nodes.extend(selected_nodes.clone());
+    all_nodes.push(end_node);
+
+    let child_graph = WorkflowGraph {
+        nodes: all_nodes,
+        edges: child_edges,
+        groups: Vec::new(),
+    };
+    validate_workflow_dag(&child_graph).map_err(|e| format!("抽离的子流程校验失败: {e}"))?;
+
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let child_id = format!("skill-sub-{millis}");
+    let child_dir = state.active_skills_dir().join(&child_id);
+    fs::create_dir_all(child_dir.join("assets"))
+        .map_err(|e| format!("创建子技能目录失败: {e}"))?;
+
+    let parent_dir = Path::new(&parent_skill_dir);
+    for node in &selected_nodes {
+        match &node.kind {
+            NodeKind::UiAction { step } => {
+                copy_locator_assets(parent_dir, &child_dir, step.locator.as_ref());
+            }
+            NodeKind::Extract { locator, .. } => {
+                copy_locator_assets(parent_dir, &child_dir, locator.as_ref());
+            }
+            _ => {}
+        }
+    }
+
+    let trimmed_name = name.trim();
+    let child_name = if trimmed_name.is_empty() {
+        format!("子技能 {child_id}")
+    } else {
+        trimmed_name.to_string()
+    };
+
+    let mut pkg = SkillPackage {
+        schema_version: WORKFLOW_SCHEMA_VERSION,
+        id: child_id.clone(),
+        name: child_name.clone(),
+        description: format!(
+            "从工作流选区抽离的可复用子技能（{} 个节点）",
+            selected_nodes.len()
+        ),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        steps: Vec::new(),
+        workflow: Some(child_graph),
+        privacy: PrivacyPolicy::default(),
+    };
+    pkg.sync_from_workflow();
+
+    let json = serde_json::to_string_pretty(&pkg).map_err(|e| e.to_string())?;
+    fs::write(child_dir.join("skill.json"), json).map_err(|e| format!("写入子技能失败: {e}"))?;
+    fs::write(child_dir.join("SKILL.md"), render_skill_markdown(&pkg))
+        .map_err(|e| format!("写入子技能说明失败: {e}"))?;
+
+    Ok(ExtractSubskillResult {
+        child_dir: child_dir.to_string_lossy().into_owned(),
+        child_id,
+        child_name,
+        inputs: child_inputs,
+        outputs: child_outputs,
+    })
 }

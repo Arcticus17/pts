@@ -10,13 +10,15 @@ use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 use crate::commands::{
-    abort_replay, cancel_sensevoice_install, compile_skill, delete_skill, export_skill_package,
-    get_asr_status, get_hotkey_statuses, get_mcp_server_info, get_runtime_status, get_skills_dir,
-    hide_launcher, import_skill_package, install_sensevoice_asr, list_mic_devices, list_skills,
-    load_llm_settings, load_skill, open_launcher, open_main_window, open_skill_dir, pick_folder,
-    read_skill_asset, respond_confirmation, respond_teach, restart_as_admin,
-    retranscribe_skill_audio, save_llm_settings, save_skill, set_skills_dir, start_recording,
-    start_replay, stop_recording, test_mcp_server, test_microphone,
+    abort_replay, cancel_sensevoice_install, clear_step_patch, compile_skill,
+    create_blank_workflow, delete_skill, export_skill_package, extract_subskill, get_asr_status,
+    get_hotkey_statuses, get_mcp_server_info, get_runtime_status, get_skill_patches,
+    get_skills_dir, hide_launcher, import_skill_package, install_sensevoice_asr,
+    list_mic_devices, list_skills, load_llm_settings, load_skill, open_launcher, open_main_window,
+    open_skill_dir, pick_folder, read_skill_asset, respond_confirmation, respond_human_gate,
+    respond_teach, restart_as_admin, retranscribe_skill_audio, save_llm_settings, save_skill,
+    set_skill_archived, set_skills_dir, start_recording, start_replay, stop_recording,
+    test_mcp_server, test_microphone, validate_workflow_graph,
 };
 use crate::state::{DesktopState, probe_dir_writable};
 use crate::tray::{
@@ -65,7 +67,7 @@ fn build_main_window(
 fn build_hud_window(app: &AppHandle, dir: Option<PathBuf>) -> tauri::Result<tauri::WebviewWindow> {
     let mut builder = WebviewWindowBuilder::new(app, "hud", WebviewUrl::App("hud.html".into()))
         .title("PTS HUD")
-        .inner_size(380.0, 58.0)
+        .inner_size(420.0, 76.0)
         .decorations(false)
         .transparent(true)
         .always_on_top(true)
@@ -271,7 +273,12 @@ pub fn run() {
             list_skills,
             load_skill,
             save_skill,
+            create_blank_workflow,
+            validate_workflow_graph,
+            get_skill_patches,
+            clear_step_patch,
             delete_skill,
+            set_skill_archived,
             read_skill_asset,
             start_recording,
             stop_recording,
@@ -285,7 +292,9 @@ pub fn run() {
             start_replay,
             respond_confirmation,
             respond_teach,
+            respond_human_gate,
             abort_replay,
+            extract_subskill,
             load_llm_settings,
             save_llm_settings,
             open_launcher,

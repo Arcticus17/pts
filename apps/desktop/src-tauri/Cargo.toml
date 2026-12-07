@@ -12,6 +12,7 @@ pts-asr = { path = "../../../crates/pts-asr" }
 pts-compiler = { path = "../../../crates/pts-compiler" }
 pts-core = { path = "../../../crates/pts-core" }
 pts-win = { path = "../../../crates/pts-win" }
+pts-workflow = { path = "../../../crates/pts-workflow" }
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2", features = ["tray-icon"] }
