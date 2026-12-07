@@ -33,8 +33,8 @@
 
 ## 3. Layout & Ergonomics
 - **Main Window (`1160×760`, min `900×600`)**:
-  - **Left Rail (`248px`)**: Brand & theme control, Capture pod (Record + Voice-while-doing), Skill search & list, Footer dock (Quick Launcher, Storage Dir, Settings & MCP).
-  - **Center Canvas (`1fr`)**: Sticky skill command bar, step filter pills, timeline step editor with inline `TypeText` synchronization & keyframe lightbox preview.
-  - **Right Inspector (`316px`, collapsible)**: Dedicated Parameters (`skill.inputs` + `Tier 3` self-heal toggle) & Live Execution Console (wrapping, selectable, 1-click copy logs).
+  - **Left Rail (`248px`)**: Brand & theme control, Capture pod (Record + Voice-while-doing), Skill search & list with per-skill Archive/Unarchive/Delete actions & archived filter toggle, Footer dock (Quick Launcher, Storage Dir, Settings & MCP).
+  - **Center Canvas (`1fr`)**: Sticky skill command bar with **Timeline / Visual Workflow DAG Canvas** view toggle (`WorkflowCanvas` supporting pan/zoom, wheel-isolated menus, `Condition`/`Loop`/`Llm`/`HumanGate`/`SubSkill`/`Extract`/`Transform`/`Comment` nodes, `StageGroup` frames, local branch recording, and `Ctrl+D`/`Ctrl+C`+`Ctrl+V` cloning) alongside the filterable Timeline Step Editor with inline `TypeText` synchronization & keyframe lightbox preview.
+  - **Right Inspector (`316px`, collapsible `Ctrl+B`)**: Contextual **`NodeInspector`** for selected DAG nodes plus **`RunInspector`** (`Start.inputs`, `Tier 3` self-heal toggle, structured `End.outputs`, and wrapping, selectable, 1-click copy Live Execution Console).
 - **Dynamic Island HUD (`420×76` frameless shadow-safe stage, `396×52` pill)**: Matte obsidian glass pill (`#0d1017` -> `#151a25`) with subtle state ambient glow, drag grip, live radar beacon, tabular timer, step-capture flash badge, 5-bar voice equalizer, replay progress hairline, and skip/stop controls.
 - **Quick Launcher (`640×470` frameless)**: Theme-synced Spotlight palette with instant keyboard navigation (`↑↓`, `Enter`, `Ctrl+Enter`, `Esc`) and inline variable runner.
